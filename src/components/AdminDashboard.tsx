@@ -29,12 +29,31 @@ import {
   X,
 } from 'lucide-react';
 import {
-  apiRequest,
   COVER_OPTIONS,
   formatDateId,
   formatDateTimeWib,
   formatRupiah,
 } from '../lib/api.ts';
+import {
+  addStudyProgramByAdmin,
+  confirmFineByAdmin,
+  createAdminByAdmin,
+  createBookByAdmin,
+  deleteBookByAdmin,
+  deleteCategoryByAdmin,
+  deleteStudyProgramByAdmin,
+  getAdminDashboard,
+  getAdminLoans,
+  getAdminMembers,
+  getAdminNotifications,
+  getAdminReports,
+  requestBorrowerChangeByAdmin,
+  saveCategoryByAdmin,
+  triggerAdminNotificationSync,
+  updateBookByAdmin,
+  updateLoanStatusByAdmin,
+  updateSettingsByAdmin,
+} from '../lib/localStore.ts';
 import type {
   AdminDashboardStats,
   BookItem,
@@ -182,18 +201,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const loadAdminAll = useCallback(async () => {
     try {
-      const [dashRes, loansRes, membersRes, notifRes, repRes] = await Promise.all([
-        apiRequest<{ stats: AdminDashboardStats }>('/api/admin/dashboard'),
-        apiRequest<{ loans: LoanRecord[] }>('/api/admin/loans'),
-        apiRequest<{ members: UserProfile[] }>('/api/admin/members'),
-        apiRequest<{ notifications: NotificationItem[] }>('/api/admin/notifications'),
-        apiRequest<typeof reports>('/api/admin/reports'),
-      ]);
-      setStats(dashRes.stats);
-      setLoans(loansRes.loans);
-      setMembers(membersRes.members);
-      setNotifications(notifRes.notifications);
-      setReports(repRes);
+      setStats(getAdminDashboard());
+      setLoans(getAdminLoans());
+      setMembers(getAdminMembers());
+      setNotifications(getAdminNotifications());
+      setReports(getAdminReports());
     } catch (err) {
       console.error(err);
     }
@@ -294,16 +306,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setFeedback(null);
     try {
       if (editingBook) {
-        await apiRequest(`/api/admin/books/${editingBook.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(bookForm),
-        });
+        updateBookByAdmin(editingBook.id, bookForm);
         setFeedback({ type: 'ok', text: 'Data buku berhasil diperbarui.' });
       } else {
-        await apiRequest('/api/admin/books', {
-          method: 'POST',
-          body: JSON.stringify(bookForm),
-        });
+        createBookByAdmin(bookForm);
         setFeedback({ type: 'ok', text: 'Buku baru berhasil ditambahkan ke katalog.' });
       }
       setBookModalOpen(false);
@@ -319,7 +325,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   async function handleDeleteBook(book: BookItem) {
     setFeedback(null);
     try {
-      await apiRequest(`/api/admin/books/${book.id}`, { method: 'DELETE' });
+      deleteBookByAdmin(book.id);
       setFeedback({ type: 'ok', text: `Buku "${book.title}" dihapus.` });
       await Promise.all([onRefreshGlobal(), loadAdminAll()]);
     } catch (err) {
@@ -337,10 +343,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   ) {
     setFeedback(null);
     try {
-      await apiRequest(`/api/admin/loans/${loanId}/status`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status, rejection_reason }),
-      });
+      updateLoanStatusByAdmin(loanId, status, rejection_reason);
       setRejectLoanTarget(null);
       setRejectReason('');
       setFeedback({ type: 'ok', text: `Status peminjaman diubah menjadi "${status}".` });
@@ -356,7 +359,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   async function handleConfirmFine(loanId: number) {
     setFeedback(null);
     try {
-      await apiRequest(`/api/admin/loans/${loanId}/confirm-fine`, { method: 'POST' });
+      confirmFineByAdmin(loanId);
       setFeedback({ type: 'ok', text: 'Pembayaran denda berhasil dikonfirmasi.' });
       await loadAdminAll();
     } catch (err) {
@@ -372,13 +375,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!changeBorrowerLoan) return;
     setFeedback(null);
     try {
-      await apiRequest(`/api/admin/loans/${changeBorrowerLoan.id}/change-borrower`, {
-        method: 'POST',
-        body: JSON.stringify({
-          to_user_id: replacementUserId,
-          reason: replacementReason,
-        }),
-      });
+      requestBorrowerChangeByAdmin(
+        changeBorrowerLoan.id,
+        replacementUserId,
+        replacementReason
+      );
       setChangeBorrowerLoan(null);
       setReplacementUserId(0);
       setReplacementReason('');
@@ -402,25 +403,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
     try {
-      if (catForm.id > 0) {
-        await apiRequest(`/api/admin/categories/${catForm.id}`, {
-          method: 'PUT',
-          body: JSON.stringify({
-            name: catForm.name,
-            subfields,
-            description: catForm.description,
-          }),
-        });
-      } else {
-        await apiRequest('/api/admin/categories', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: catForm.name,
-            subfields,
-            description: catForm.description,
-          }),
-        });
-      }
+      saveCategoryByAdmin({
+        id: catForm.id > 0 ? catForm.id : undefined,
+        name: catForm.name,
+        subfields,
+        description: catForm.description,
+      });
       setCatForm({ id: 0, name: '', subfieldsText: '', description: '' });
       setFeedback({ type: 'ok', text: 'Kategori koleksi berhasil disimpan.' });
       await Promise.all([onRefreshGlobal(), loadAdminAll()]);
@@ -434,7 +422,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   async function handleDeleteCategory(id: number) {
     try {
-      await apiRequest(`/api/admin/categories/${id}`, { method: 'DELETE' });
+      deleteCategoryByAdmin(id);
       setFeedback({ type: 'ok', text: 'Kategori dihapus.' });
       await Promise.all([onRefreshGlobal(), loadAdminAll()]);
     } catch (err) {
@@ -448,10 +436,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   async function handleAddProdi(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await apiRequest('/api/admin/study-programs', {
-        method: 'POST',
-        body: JSON.stringify(prodiForm),
-      });
+      addStudyProgramByAdmin(prodiForm);
       setProdiForm({ ...prodiForm, name: '', code: '' });
       setFeedback({ type: 'ok', text: 'Program studi berhasil ditambahkan.' });
       await onRefreshGlobal();
@@ -464,24 +449,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }
 
   async function handleDeleteProdi(id: number) {
-    await apiRequest(`/api/admin/study-programs/${id}`, { method: 'DELETE' });
-    await onRefreshGlobal();
+    try {
+      deleteStudyProgramByAdmin(id);
+      await onRefreshGlobal();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Gagal menghapus program studi.',
+      });
+    }
   }
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
     setFeedback(null);
     try {
-      await apiRequest('/api/admin/settings', {
-        method: 'PUT',
-        body: JSON.stringify({
-          hours: hoursDraft,
-          max_books_per_user: maxBooksDraft,
-          loan_duration_days: durationDraft,
-          fine_per_book_per_day: fineDraft,
-          return_cutoff_time: cutoffDraft,
-          official_logo_data_url: logoDraft,
-        }),
+      updateSettingsByAdmin({
+        hours: hoursDraft,
+        max_books_per_user: maxBooksDraft,
+        loan_duration_days: durationDraft,
+        fine_per_book_per_day: fineDraft,
+        return_cutoff_time: cutoffDraft,
+        official_logo_data_url: logoDraft,
       });
       setFeedback({ type: 'ok', text: 'Pengaturan operasional & identitas resmi berhasil disimpan.' });
       await onRefreshGlobal();
@@ -513,10 +502,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.preventDefault();
     setFeedback(null);
     try {
-      await apiRequest('/api/admin/admins', {
-        method: 'POST',
-        body: JSON.stringify(newAdminForm),
-      });
+      createAdminByAdmin(newAdminForm);
       setNewAdminForm({ full_name: '', identifier: '', email: '', phone: '', password: '' });
       setFeedback({ type: 'ok', text: 'Akun Pustakawan / Admin baru berhasil dibuat.' });
     } catch (err) {
@@ -1621,7 +1607,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      await apiRequest('/api/admin/notifications/sync', { method: 'POST' });
+                      triggerAdminNotificationSync();
                       await loadAdminAll();
                       setFeedback({
                         type: 'ok',

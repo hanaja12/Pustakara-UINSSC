@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Lock, ShieldCheck, UserPlus, X } from 'lucide-react';
-import { apiRequest, setAuthToken } from '../lib/api.ts';
+import {
+  claimAdmin,
+  getAdminStatus,
+  loginUser,
+  registerMember,
+} from '../lib/localStore.ts';
 import type { StudyProgramItem, UserProfile } from '../types.ts';
 import { UniversityLogo } from './UniversityLogo.tsx';
 
@@ -63,11 +68,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    apiRequest<{ adminClaimed: boolean; envPasscodeConfigured: boolean }>(
-      '/api/auth/admin-status'
-    )
-      .then((res) => setAdminStatus(res))
-      .catch(() => {});
+    setAdminStatus(getAdminStatus());
   }, [open]);
 
   useEffect(() => {
@@ -95,16 +96,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     setLoading(true);
     try {
-      const res = await apiRequest<{ user: UserProfile; token: string }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({
-          account,
-          password,
-          expected_portal: loginPortal,
-        }),
+      const loggedInUser = loginUser({
+        account,
+        password,
+        expected_portal: loginPortal,
       });
-      setAuthToken(res.token);
-      onSuccess(res.user);
+      onSuccess(loggedInUser);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal masuk.');
     } finally {
@@ -117,22 +114,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     setLoading(true);
     try {
-      const res = await apiRequest<{ user: UserProfile; token: string }>(
-        '/api/auth/admin-claim',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            full_name: fullName,
-            identifier,
-            email,
-            phone,
-            password: regPassword,
-            confirm_password: confirmPassword,
-          }),
-        }
-      );
-      setAuthToken(res.token);
-      onSuccess(res.user);
+      const adminUser = claimAdmin({
+        full_name: fullName,
+        identifier,
+        email,
+        phone,
+        password: regPassword,
+        confirm_password: confirmPassword,
+      });
+      onSuccess(adminUser);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengaktivasi akun admin.');
     } finally {
@@ -146,22 +136,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
     const role = tab === 'register_mahasiswa' ? 'mahasiswa' : 'dosen';
     try {
-      const res = await apiRequest<{ user: UserProfile; token: string }>('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          role,
-          full_name: fullName,
-          identifier,
-          faculty,
-          study_program: studyProgram,
-          email,
-          phone,
-          password: regPassword,
-          confirm_password: confirmPassword,
-        }),
+      const memberUser = registerMember({
+        role,
+        full_name: fullName,
+        identifier,
+        faculty,
+        study_program: studyProgram,
+        email,
+        phone,
+        password: regPassword,
+        confirm_password: confirmPassword,
       });
-      setAuthToken(res.token);
-      onSuccess(res.user);
+      onSuccess(memberUser);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mendaftar.');
     } finally {

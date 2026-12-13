@@ -20,7 +20,18 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { apiRequest, formatDateId, formatDateTimeWib, formatRupiah } from '../lib/api.ts';
+import { formatDateId, formatDateTimeWib, formatRupiah } from '../lib/api.ts';
+import {
+  cancelLoan,
+  createLoan,
+  getMyBorrowerChanges,
+  getMyLoans,
+  getMyNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  respondBorrowerChange,
+  updateProfile,
+} from '../lib/localStore.ts';
 import type {
   BookItem,
   CategoryItem,
@@ -117,14 +128,9 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
 
   const loadMemberData = useCallback(async () => {
     try {
-      const [loanRes, notifRes, changeRes] = await Promise.all([
-        apiRequest<{ loans: LoanRecord[] }>('/api/loans/my'),
-        apiRequest<{ notifications: NotificationItem[] }>('/api/notifications'),
-        apiRequest<{ requests: PendingChangeItem[] }>('/api/borrower-changes/my'),
-      ]);
-      setLoans(loanRes.loans);
-      setNotifications(notifRes.notifications);
-      setChangeRequests(changeRes.requests);
+      setLoans(getMyLoans());
+      setNotifications(getMyNotifications());
+      setChangeRequests(getMyBorrowerChanges());
     } catch (err) {
       console.error(err);
     } finally {
@@ -215,12 +221,9 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
     setFeedback(null);
     setSubmittingLoan(true);
     try {
-      await apiRequest('/api/loans', {
-        method: 'POST',
-        body: JSON.stringify({
-          bookIds: basket.map((b) => b.id),
-          notes: loanNotes || undefined,
-        }),
+      createLoan({
+        bookIds: basket.map((b) => b.id),
+        notes: loanNotes || undefined,
       });
       onClearBasket();
       setLoanNotes('');
@@ -243,7 +246,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   async function handleCancelLoan(loanId: number) {
     setFeedback(null);
     try {
-      await apiRequest(`/api/loans/${loanId}/cancel`, { method: 'POST' });
+      cancelLoan(loanId);
       await Promise.all([loadMemberData(), onRefreshGlobal()]);
       setFeedback({ type: 'ok', text: 'Pengajuan peminjaman berhasil dibatalkan.' });
     } catch (err) {
@@ -257,10 +260,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   async function handleRespondChangeRequest(reqId: number, accept: boolean) {
     setFeedback(null);
     try {
-      await apiRequest(`/api/borrower-changes/${reqId}/respond`, {
-        method: 'POST',
-        body: JSON.stringify({ accept }),
-      });
+      respondBorrowerChange(reqId, accept);
       await Promise.all([loadMemberData(), onRefreshGlobal()]);
       setFeedback({
         type: 'ok',
@@ -277,12 +277,12 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   }
 
   async function handleMarkRead(id: number) {
-    await apiRequest(`/api/notifications/${id}/read`, { method: 'POST' });
+    markNotificationRead(id);
     setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: 1 } : n)));
   }
 
   async function handleMarkAllRead() {
-    await apiRequest('/api/notifications/read-all', { method: 'POST' });
+    markAllNotificationsRead();
     setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
   }
 
@@ -291,16 +291,13 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
     setSavingProfile(true);
     setFeedback(null);
     try {
-      const res = await apiRequest<{ user: UserProfile }>('/api/auth/profile', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          full_name: profileName,
-          phone: profilePhone,
-          faculty: profileFaculty,
-          study_program: profileProdi,
-        }),
+      const updatedUser = updateProfile({
+        full_name: profileName,
+        phone: profilePhone,
+        faculty: profileFaculty,
+        study_program: profileProdi,
       });
-      onUserUpdated(res.user);
+      onUserUpdated(updatedUser);
       setFeedback({ type: 'ok', text: 'Profil akun Anda berhasil diperbarui.' });
     } catch (err) {
       setFeedback({

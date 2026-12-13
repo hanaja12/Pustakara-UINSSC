@@ -4,7 +4,11 @@ import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { BookDetailModal } from './components/BookDetailModal.tsx';
 import { MemberDashboard } from './components/MemberDashboard.tsx';
 import { PublicPortal } from './components/PublicPortal.tsx';
-import { apiRequest, setAuthToken } from './lib/api.ts';
+import {
+  getCurrentSessionUser,
+  getPublicBootstrap,
+  logoutUser,
+} from './lib/localStore.ts';
 import type {
   BookItem,
   CategoryItem,
@@ -35,15 +39,19 @@ export default function App() {
   const [basket, setBasket] = useState<BookItem[]>([]);
 
   const fetchBootstrap = useCallback(async () => {
-    const data = await apiRequest<BootstrapPayload>('/api/public/bootstrap');
+    const data = getPublicBootstrap();
     setBootstrap(data);
   }, []);
 
   const checkSession = useCallback(async () => {
     try {
-      const me = await apiRequest<{ user: UserProfile }>('/api/auth/me');
-      setUser(me.user);
-      setViewMode('dashboard');
+      const currentUser = getCurrentSessionUser();
+      if (currentUser) {
+        setUser(currentUser);
+        setViewMode('dashboard');
+      } else {
+        setUser(null);
+      }
     } catch {
       setUser(null);
     }
@@ -66,12 +74,7 @@ export default function App() {
   }
 
   async function handleLogout() {
-    try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
-    } catch {
-      // Ignore if session already expired
-    }
-    setAuthToken(null);
+    logoutUser();
     setUser(null);
     setBasket([]);
     setViewMode('public');
