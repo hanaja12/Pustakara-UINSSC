@@ -1,0 +1,6 @@
+{
+  "name": "PUSTAKARA UINSSC",
+  "description": "Sistem Informasi Perpustakaan UIN Siber Syekh Nurjati Cirebon — Satu Akses, Beragam Pengetahuan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
