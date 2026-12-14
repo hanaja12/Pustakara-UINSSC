@@ -484,6 +484,33 @@ function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
     }
   }
 
+  for (const user of db.users) {
+    if (user.role !== 'mahasiswa' && user.role !== 'dosen') continue;
+    const activeCount = getActiveLoanItemCount(db, user.id);
+    if (activeCount > settings.max_books_per_user) {
+      const quotaKey = `QuotaExceeded:${user.id}:${activeCount}:${settings.max_books_per_user}`;
+      if (!db.notifications.some((n) => n.dedup_key === quotaKey)) {
+        insertNotificationIfUnique(db, {
+          user_id: user.id,
+          loan_id: null,
+          type: 'Status',
+          dedup_key: quotaKey,
+          title: 'Melebihi Batas Maksimal Peminjaman',
+          message: `Jumlah peminjaman aktif atas nama ${user.full_name} saat ini (${activeCount} buku) melebihi batas maksimal ${settings.max_books_per_user} buku. Harap segera mengembalikan buku yang telah dipinjam.`,
+          borrower_name: user.full_name,
+          book_title: `${activeCount} buku aktif`,
+          due_date_str: '-',
+          due_time_str: '-',
+          remaining_info: `Melebihi batas (${activeCount}/${settings.max_books_per_user} buku)`,
+          fine_info: 'Tidak dapat meminjam buku baru sampai kuota kembali tersedia',
+          is_read: 0,
+          created_at: nowIso,
+        });
+        mutated = true;
+      }
+    }
+  }
+
   return mutated;
 }
 
@@ -694,8 +721,8 @@ export function registerMember(input: {
   identifier: string;
   faculty: string;
   study_program: string;
-  email: string;
-  phone: string;
+  email?: string;
+  phone?: string;
   password: string;
   confirm_password: string;
 }): UserProfile {
@@ -707,8 +734,6 @@ export function registerMember(input: {
     !input.identifier?.trim() ||
     !input.faculty?.trim() ||
     !input.study_program?.trim() ||
-    !input.email?.trim() ||
-    !input.phone?.trim() ||
     !input.password ||
     !input.confirm_password
   ) {
@@ -721,19 +746,22 @@ export function registerMember(input: {
     throw new Error('Password dan konfirmasi password tidak cocok.');
   }
 
-  const cleanEmail = input.email.trim().toLowerCase();
+  const cleanEmail = input.email ? input.email.trim().toLowerCase() : '';
+  const cleanPhone = input.phone ? input.phone.trim() : '';
   const cleanId = input.identifier.trim();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     throw new Error('Format email aktif tidak valid.');
   }
 
   const db = loadDb();
   const conflict = db.users.find(
-    (u) => u.email.toLowerCase() === cleanEmail || u.identifier === cleanId
+    (u) =>
+      u.identifier.toLowerCase() === cleanId.toLowerCase() ||
+      (cleanEmail !== '' && u.email !== '' && u.email.toLowerCase() === cleanEmail)
   );
   if (conflict) {
     throw new Error(
-      conflict.email.toLowerCase() === cleanEmail
+      cleanEmail !== '' && conflict.email.toLowerCase() === cleanEmail
         ? 'Email tersebut sudah terdaftar di sistem.'
         : `${input.role === 'mahasiswa' ? 'NIM' : 'NIP/NIDN'} tersebut sudah terdaftar di sistem.`
     );
@@ -748,7 +776,7 @@ export function registerMember(input: {
     faculty: input.faculty.trim(),
     study_program: input.study_program.trim(),
     email: cleanEmail,
-    phone: input.phone.trim(),
+    phone: cleanPhone,
     password_hash: hashPasswordClient(input.password),
     is_active: 1,
     created_at: now,
@@ -767,17 +795,27 @@ export function loginUser(input: {
 }): UserProfile {
   const cleanAccount = (input.account || '').trim();
   if (!cleanAccount || !input.password) {
-    throw new Error('Masukkan email / NIM / NIP dan password Anda.');
+    throw new Error(
+      input.expected_portal === 'admin'
+        ? 'Masukkan email / NIP admin dan password Anda.'
+        : 'Masukkan NIM / NIP / NIDN dan password Anda.'
+    );
   }
 
   const db = loadDb();
+  const cleanAccountLower = cleanAccount.toLowerCase();
   const user = db.users.find(
     (u) =>
-      u.email.toLowerCase() === cleanAccount.toLowerCase() || u.identifier === cleanAccount
+      u.identifier.toLowerCase() === cleanAccountLower ||
+      (u.email !== '' && u.email.toLowerCase() === cleanAccountLower)
   );
 
   if (!user || !verifyPasswordClient(input.password, user.password_hash)) {
-    throw new Error('Email / NIM / NIP atau password salah.');
+    throw new Error(
+      input.expected_portal === 'admin'
+        ? 'Email / NIP admin atau password salah.'
+        : 'NIM / NIP / NIDN atau password salah.'
+    );
   }
   if (user.is_active !== 1) {
     throw new Error('Akun Anda sedang dinonaktifkan oleh pengelola.');
@@ -789,8 +827,15 @@ export function loginUser(input: {
     throw new Error('Akun Admin silakan masuk melalui tab Admin / Pustakawan.');
   }
 
+  if (syncLoansAndNotificationsInternal(db)) {
+    saveDb(db);
+  }
+
   setSessionUserId(user.id);
-  return stripPassword(user);
+  return {
+    ...stripPassword(user),
+    active_loans_count: getActiveLoanItemCount(db, user.id),
+  };
 }
 
 export function logoutUser(): void {
@@ -799,7 +844,7 @@ export function logoutUser(): void {
 
 export function updateProfile(input: {
   full_name: string;
-  phone: string;
+  phone?: string;
   faculty: string;
   study_program: string;
 }): UserProfile {
@@ -807,14 +852,15 @@ export function updateProfile(input: {
   const user = requireActiveUser(db);
   if (
     !input.full_name?.trim() ||
-    !input.phone?.trim() ||
     !input.faculty?.trim() ||
     !input.study_program?.trim()
   ) {
-    throw new Error('Semua data profil wajib diisi.');
+    throw new Error('Nama lengkap, fakultas, dan program studi wajib diisi.');
   }
   user.full_name = input.full_name.trim();
-  user.phone = input.phone.trim();
+  if (input.phone !== undefined) {
+    user.phone = input.phone.trim();
+  }
   user.faculty = input.faculty.trim();
   user.study_program = input.study_program.trim();
   saveDb(db);

@@ -1185,7 +1185,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </th>
                             <th className="px-4 py-3 font-semibold">Nama Lengkap</th>
                             <th className="px-4 py-3 font-semibold">Fakultas & Program Studi</th>
-                            <th className="px-4 py-3 font-semibold">Kontak</th>
                             <th className="px-4 py-3 font-semibold text-right">Pinjaman Aktif</th>
                             <th className="px-4 py-3 font-semibold text-right">Terdaftar</th>
                           </tr>
@@ -1202,10 +1201,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <td className="px-4 py-3">
                                 <div className="text-[#082E1F]">{m.study_program}</div>
                                 <div className="text-[11px] text-[#57685F]">{m.faculty}</div>
-                              </td>
-                              <td className="px-4 py-3">
-                                <div>{m.email}</div>
-                                <div className="text-[11px] text-[#57685F]">{m.phone}</div>
                               </td>
                               <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-[#0D5C3B]">
                                 {m.active_loans_count ?? 0}/{settings.max_books_per_user}

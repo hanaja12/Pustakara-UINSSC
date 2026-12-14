@@ -32,6 +32,7 @@ import {
   respondBorrowerChange,
   updateProfile,
 } from '../lib/localStore.ts';
+import { calendarDaysUntilDue, getJakartaParts } from '../lib/timeUtils.ts';
 import type {
   BookItem,
   CategoryItem,
@@ -121,7 +122,6 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
 
   // Profile edit state
   const [profileName, setProfileName] = useState(user.full_name);
-  const [profilePhone, setProfilePhone] = useState(user.phone);
   const [profileFaculty, setProfileFaculty] = useState(user.faculty);
   const [profileProdi, setProfileProdi] = useState(user.study_program);
   const [savingProfile, setSavingProfile] = useState(false);
@@ -144,7 +144,6 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
 
   useEffect(() => {
     setProfileName(user.full_name);
-    setProfilePhone(user.phone);
     setProfileFaculty(user.faculty);
     setProfileProdi(user.study_program);
   }, [user]);
@@ -193,6 +192,37 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
         .reduce((sum, l) => sum + l.fine_amount, 0),
     [loans]
   );
+
+  const deadlineWarnings = useMemo(() => {
+    const todayIso = getJakartaParts(new Date()).isoDate;
+    const nowMs = Date.now();
+    const overdue: Array<{ loan: LoanRecord; daysLateEstimate: number }> = [];
+    const approaching: Array<{ loan: LoanRecord; daysLeft: number }> = [];
+
+    for (const loan of loans) {
+      if (loan.status !== 'Sedang Dipinjam' && loan.status !== 'Terlambat') continue;
+      if (!loan.due_at) continue;
+      const dueMs = Date.parse(loan.due_at);
+      if (loan.status === 'Terlambat' || (!Number.isNaN(dueMs) && nowMs > dueMs)) {
+        const daysLateEstimate = !Number.isNaN(dueMs)
+          ? Math.max(1, Math.ceil((nowMs - dueMs) / (24 * 60 * 60 * 1000)))
+          : 1;
+        overdue.push({ loan, daysLateEstimate });
+      } else {
+        const daysLeft = calendarDaysUntilDue(todayIso, loan.due_at);
+        if (daysLeft >= 0 && daysLeft <= 2) {
+          approaching.push({ loan, daysLeft });
+        }
+      }
+    }
+
+    return { overdue, approaching };
+  }, [loans]);
+
+  const hasUrgentAlerts =
+    deadlineWarnings.overdue.length > 0 ||
+    deadlineWarnings.approaching.length > 0 ||
+    activeBookCount >= settings.max_books_per_user;
 
   const filteredBooks = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
@@ -293,7 +323,6 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
     try {
       const updatedUser = updateProfile({
         full_name: profileName,
-        phone: profilePhone,
         faculty: profileFaculty,
         study_program: profileProdi,
       });
@@ -360,7 +389,13 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setBellOpen((v) => !v)}
-                className="relative inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#E2DCCE] bg-[#FAF8F3] text-[#082E1F] hover:border-[#0D5C3B]"
+                className={`relative inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors ${
+                  deadlineWarnings.overdue.length > 0
+                    ? 'border-[#B91C1C]/40 bg-[#FEF2F2] text-[#B91C1C] hover:border-[#B91C1C]'
+                    : deadlineWarnings.approaching.length > 0 || unreadCount > 0
+                    ? 'border-[#C59B27] bg-[#F9F3E1] text-[#082E1F] hover:border-[#0D5C3B]'
+                    : 'border-[#E2DCCE] bg-[#FAF8F3] text-[#082E1F] hover:border-[#0D5C3B]'
+                }`}
                 aria-label="Notifikasi pengingat"
               >
                 <Bell className="h-4 w-4" />
@@ -373,28 +408,58 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
 
               {bellOpen && (
                 <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-xl border border-[#E2DCCE] bg-[#FFFFFF] shadow-xl z-50">
-                  <div className="flex items-center justify-between border-b border-[#EDE8DC] px-4 py-3">
+                  <div className="flex items-center justify-between gap-2 border-b border-[#EDE8DC] px-4 py-3">
                     <span className="text-xs font-semibold text-[#082E1F]">
-                      Notifikasi Terbaru ({unreadCount} belum dibaca)
+                      Notifikasi ({unreadCount} belum dibaca)
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBellOpen(false);
-                        setActiveMenu('notifikasi');
-                      }}
-                      className="text-xs font-semibold text-[#0D5C3B] hover:underline"
-                    >
-                      Lihat Semua
-                    </button>
+                    <div className="flex items-center gap-3">
+                      {unreadCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleMarkAllRead}
+                          className="text-xs font-medium text-[#57685F] hover:text-[#082E1F]"
+                        >
+                          Tandai Dibaca
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBellOpen(false);
+                          setActiveMenu('notifikasi');
+                        }}
+                        className="text-xs font-semibold text-[#0D5C3B] hover:underline"
+                      >
+                        Lihat Semua
+                      </button>
+                    </div>
                   </div>
+                  {hasUrgentAlerts && (
+                    <div className="border-b border-[#EDE8DC] bg-[#F9F3E1]/70 px-4 py-2.5 text-[11px] text-[#082E1F]">
+                      {deadlineWarnings.overdue.length > 0 && (
+                        <p className="font-semibold text-[#B91C1C]">
+                          {deadlineWarnings.overdue.length} peminjaman melewati batas pengembalian.
+                        </p>
+                      )}
+                      {deadlineWarnings.approaching.length > 0 && (
+                        <p className="font-semibold text-[#6B500B]">
+                          {deadlineWarnings.approaching.length} peminjaman mendekati jatuh tempo.
+                        </p>
+                      )}
+                      {activeBookCount >= settings.max_books_per_user && (
+                        <p className="text-[#4A5D53]">
+                          Kuota aktif: {activeBookCount}/{settings.max_books_per_user} buku.
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <div className="max-h-80 divide-y divide-[#EDE8DC] overflow-y-auto">
                     {notifications.length === 0 ? (
                       <p className="p-4 text-center text-xs text-[#57685F]">
                         Belum ada notifikasi.
                       </p>
                     ) : (
-                      notifications.slice(0, 5).map((n) => (
+                      notifications.slice(0, 6).map((n) => (
                         <button
                           key={n.id}
                           type="button"
@@ -423,7 +488,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                           </div>
                           <p className="mt-1 text-xs font-semibold text-[#082E1F]">{n.title}</p>
                           <p className="mt-0.5 line-clamp-2 text-xs text-[#4A5D53]">
-                            {n.book_title} · Batas: {n.due_date_str} ({n.due_time_str})
+                            {n.book_title} · {n.remaining_info}
                           </p>
                         </button>
                       ))
@@ -598,6 +663,126 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Automatic In-App Warning Banners (Overdue / Approaching Deadline / Quota Limit) */}
+              {deadlineWarnings.overdue.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[#B91C1C]/40 bg-[#FEF2F2] p-5 text-xs text-[#7F1D1D]"
+                >
+                  <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+                    <div className="flex items-start gap-3">
+                      <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#B91C1C]" />
+                      <div className="space-y-1.5">
+                        <h2 className="text-sm font-semibold text-[#991B1B]">
+                          Peringatan: {deadlineWarnings.overdue.length} Peminjaman Melewati Batas
+                          Pengembalian
+                        </h2>
+                        <ul className="space-y-1 text-[#7F1D1D]">
+                          {deadlineWarnings.overdue.map(({ loan, daysLateEstimate }) => (
+                            <li key={loan.id} className="tabular-nums">
+                              <span className="font-mono font-semibold">{loan.loan_code}</span> ·{' '}
+                              {loan.items.map((i) => i.title).join('; ')} — Batas:{' '}
+                              {formatDateTimeWib(loan.due_at)} (Terlambat {daysLateEstimate} hari ·
+                              Denda: {formatRupiah(loan.fine_amount)})
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setActiveMenu('pengembalian')}
+                        className="rounded-lg bg-[#B91C1C] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#991B1B] whitespace-nowrap"
+                      >
+                        Lihat Pengembalian & Denda
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveMenu('notifikasi')}
+                        className="rounded-lg border border-[#B91C1C]/40 bg-white px-3.5 py-2 text-xs font-semibold text-[#991B1B] hover:bg-[#FEF2F2] whitespace-nowrap"
+                      >
+                        Detail Notifikasi
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {deadlineWarnings.approaching.length > 0 && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-[#C59B27] bg-[#F9F3E1] p-5 text-xs text-[#6B500B]"
+                >
+                  <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+                    <div className="flex items-start gap-3">
+                      <Clock className="mt-0.5 h-5 w-5 shrink-0 text-[#9B7716]" />
+                      <div className="space-y-1.5">
+                        <h2 className="text-sm font-semibold text-[#082E1F]">
+                          Pengingat Batas Waktu: {deadlineWarnings.approaching.length} Peminjaman
+                          Mendekati Jatuh Tempo
+                        </h2>
+                        <ul className="space-y-1 text-[#4A5D53]">
+                          {deadlineWarnings.approaching.map(({ loan, daysLeft }) => {
+                            const remText =
+                              daysLeft === 0
+                                ? `Hari ini (Hari H) paling lambat ${settings.return_cutoff_time.replace(':', '.')} WIB`
+                                : daysLeft === 1
+                                ? 'Besok (H-1)'
+                                : '2 hari lagi (H-2)';
+                            return (
+                              <li key={loan.id} className="tabular-nums">
+                                <span className="font-mono font-semibold text-[#082E1F]">
+                                  {loan.loan_code}
+                                </span>{' '}
+                                · {loan.items.map((i) => i.title).join('; ')} —{' '}
+                                <span className="font-semibold text-[#9B7716]">{remText}</span> (
+                                {formatDateTimeWib(loan.due_at)})
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setActiveMenu('pengembalian')}
+                        className="rounded-lg bg-[#0D5C3B] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#082E1F] whitespace-nowrap"
+                      >
+                        Cek Jadwal Kembali
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveMenu('notifikasi')}
+                        className="rounded-lg border border-[#C59B27] bg-white px-3.5 py-2 text-xs font-semibold text-[#082E1F] hover:bg-[#FAF8F3] whitespace-nowrap"
+                      >
+                        Buka Notifikasi
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeBookCount >= settings.max_books_per_user && (
+                <div
+                  role="status"
+                  className={`rounded-xl border px-5 py-3.5 text-xs ${
+                    activeBookCount > settings.max_books_per_user
+                      ? 'border-[#B91C1C]/40 bg-[#FEF2F2] text-[#991B1B]'
+                      : 'border-[#C59B27]/60 bg-[#F9F3E1] text-[#6B500B]'
+                  }`}
+                >
+                  <span className="font-semibold text-[#082E1F]">
+                    {activeBookCount > settings.max_books_per_user
+                      ? `Melebihi Batas Peminjaman (${activeBookCount}/${settings.max_books_per_user} buku): `
+                      : `Batas Kuota Peminjaman Tercapai (${activeBookCount}/${settings.max_books_per_user} buku): `}
+                  </span>
+                  Anda belum dapat mengajukan buku tambahan sebelum mengembalikan buku yang sedang
+                  dipinjam atau membatalkan pengajuan yang masih berstatus Menunggu.
+                </div>
+              )}
 
               {/* Operational Status Alert */}
               {!operationalStatus.isOpenNow && (
@@ -1337,29 +1522,6 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                       required
                       value={profileName}
                       onChange={(e) => setProfileName(e.target.value)}
-                      className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#57685F]">
-                      Email Aktif
-                    </label>
-                    <input
-                      type="email"
-                      disabled
-                      value={user.email}
-                      className="w-full rounded-lg border border-[#EDE8DC] bg-[#FAF8F3] px-3 py-2 text-sm text-[#57685F]"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                      Nomor HP
-                    </label>
-                    <input
-                      type="tel"
-                      required
-                      value={profilePhone}
-                      onChange={(e) => setProfilePhone(e.target.value)}
                       className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
                     />
                   </div>

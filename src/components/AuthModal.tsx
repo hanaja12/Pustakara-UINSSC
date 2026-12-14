@@ -142,8 +142,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         identifier,
         faculty,
         study_program: studyProgram,
-        email,
-        phone,
         password: regPassword,
         confirm_password: confirmPassword,
       });
@@ -383,7 +381,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <label className="mb-1 block text-xs font-medium text-[#082E1F]">
                       {loginPortal === 'admin'
                         ? 'Email Resmi atau NIP Admin'
-                        : 'Email Aktif, NIM, atau NIP/NIDN'}
+                        : 'NIM atau NIP/NIDN'}
                     </label>
                     <input
                       type="text"
@@ -393,7 +391,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       placeholder={
                         loginPortal === 'admin'
                           ? 'pustakawan@uinssc.ac.id'
-                          : 'mahasiswa@uinssc.ac.id / 23081001'
+                          : 'Contoh: 2308104001 atau 198506152015032001'
                       }
                       className="w-full rounded-lg border border-[#D8D0C0] px-3.5 py-2.5 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
                     />
@@ -412,10 +410,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     />
                   </div>
 
-                  {loginPortal === 'admin' && (
+                  {loginPortal === 'admin' ? (
                     <p className="text-xs text-[#57685F]">
                       Akun Admin/Pustakawan dikelola khusus oleh pengelola utama dan tidak dapat
                       didaftarkan melalui formulir umum.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-[#57685F]">
+                      Gunakan NIM (untuk Mahasiswa) atau NIP/NIDN (untuk Dosen) dan Password yang
+                      telah didaftarkan.
                     </p>
                   )}
 
@@ -453,7 +456,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   />
                 </div>
 
-                <div>
+                <div className="sm:col-span-2">
                   <label className="mb-1 block text-xs font-medium text-[#082E1F]">
                     {tab === 'register_mahasiswa' ? 'NIM' : 'NIP atau NIDN'}
                   </label>
@@ -466,20 +469,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       tab === 'register_mahasiswa' ? '2308104001' : '198506152015032001'
                     }
                     className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm font-mono text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                    Nomor HP
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    placeholder="0812xxxxxxxx"
-                    className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
                   />
                 </div>
 
@@ -517,20 +506,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       </option>
                     ))}
                   </select>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                    Email Aktif
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="nama@uinssc.ac.id"
-                    className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
-                  />
                 </div>
 
                 <div>
