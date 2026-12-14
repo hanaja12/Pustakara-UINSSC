@@ -24,8 +24,9 @@ import {
   getJakartaParts,
 } from './timeUtils.ts';
 
-const DB_STORAGE_KEY = 'pustakara_uinssc_db_v1';
-const SESSION_STORAGE_KEY = 'pustakara_uinssc_session_v1';
+const DB_STORAGE_KEY = 'pustakara_uinssc_db_v2';
+const SESSION_STORAGE_KEY = 'pustakara_uinssc_session_v2';
+const SIMULATION_OPEN_KEY = 'pustakara_uinssc_sim_open_v1';
 
 interface StoredUser extends UserProfile {
   password_hash: string;
@@ -97,6 +98,51 @@ interface LocalDatabase {
 
 let memoryFallbackDb: LocalDatabase | null = null;
 let memoryFallbackSessionUserId: number | null = null;
+let memorySimulationOpen = false;
+
+export function getSimulationOpenMode(): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(SIMULATION_OPEN_KEY);
+      if (raw !== null) return raw === '1';
+    }
+  } catch {
+    // Fallback to memory flag
+  }
+  return memorySimulationOpen;
+}
+
+export function setSimulationOpenMode(enabled: boolean): OperationalStatus {
+  memorySimulationOpen = enabled;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (enabled) {
+        window.localStorage.setItem(SIMULATION_OPEN_KEY, '1');
+      } else {
+        window.localStorage.removeItem(SIMULATION_OPEN_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage error
+  }
+  const db = loadDb();
+  return getEffectiveOperationalStatus(db.settings.hours);
+}
+
+function getEffectiveOperationalStatus(hours: DayOperationalConfig[]): OperationalStatus {
+  const base = evaluateOperationalStatus(hours);
+  if (getSimulationOpenMode()) {
+    return {
+      ...base,
+      isOpenNow: true,
+      isSimulationOpen: true,
+      todayHoursLabel: 'Mode Simulasi Buka (Demo)',
+      reason:
+        'Mode Simulasi Jam Buka aktif — layanan pengajuan peminjaman dibuka untuk keperluan uji coba/demo.',
+    };
+  }
+  return { ...base, isSimulationOpen: false };
+}
 
 // Pure TypeScript SHA-256 for browser-universal password hashing without external/backend deps
 function sha256Hex(message: string): string {
@@ -602,7 +648,7 @@ export function getPublicBootstrap() {
   if (syncLoansAndNotificationsInternal(db)) {
     saveDb(db);
   }
-  const operationalStatus: OperationalStatus = evaluateOperationalStatus(db.settings.hours);
+  const operationalStatus: OperationalStatus = getEffectiveOperationalStatus(db.settings.hours);
 
   const categories = db.categories.map((c) => ({
     ...c,
@@ -948,7 +994,7 @@ export function createLoan(input: { bookIds: number[]; notes?: string }): LoanRe
 
   syncLoansAndNotificationsInternal(db);
 
-  const opStatus = evaluateOperationalStatus(db.settings.hours);
+  const opStatus = getEffectiveOperationalStatus(db.settings.hours);
   if (!opStatus.isOpenNow) {
     throw new Error(opStatus.reason);
   }
@@ -1423,8 +1469,7 @@ export function createBookByAdmin(input: {
     shelf_location: input.shelf_location.trim(),
     total_stock: stockNum,
     available_stock: stockNum,
-    cover_image:
-      input.cover_image?.trim() || '/src/assets/images/cover_pendidikan_islam_1797129585034.jpg',
+    cover_image: input.cover_image?.trim() || 'svg:auto',
     description: input.description?.trim() || '',
     borrow_count: 0,
     created_at: now,

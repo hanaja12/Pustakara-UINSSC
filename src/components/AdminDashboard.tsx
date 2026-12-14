@@ -8,6 +8,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  Clock,
   Download,
   Edit3,
   FileText,
@@ -49,6 +50,7 @@ import {
   getAdminReports,
   requestBorrowerChangeByAdmin,
   saveCategoryByAdmin,
+  setSimulationOpenMode,
   triggerAdminNotificationSync,
   updateBookByAdmin,
   updateLoanStatusByAdmin,
@@ -1722,6 +1724,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     Atur jam operasional (Asia/Jakarta), kebijakan denda & kuota, logo resmi
                     universitas, serta tambah akun admin/pustakawan.
                   </p>
+                </div>
+
+                {/* Mode Simulasi Jam Buka (Demo / Uji Coba) */}
+                <div className="flex flex-col justify-between gap-4 rounded-xl border border-[#C59B27]/50 bg-[#F9F3E1] p-5 sm:flex-row sm:items-center">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Clock className="h-4 w-4 text-[#0D5C3B]" />
+                      <h2 className="text-sm font-semibold text-[#082E1F]">
+                        Mode Simulasi Jam Buka (Uji Coba / Demo)
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-[#4A5D53]">
+                      Aktifkan mode ini agar fitur pengajuan peminjaman tetap dapat diuji kapan saja
+                      meskipun di luar jam 08.00–16.00 WIB atau pada hari Sabtu dan Minggu.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !operationalStatus.isSimulationOpen;
+                      setSimulationOpenMode(next);
+                      await onRefreshGlobal();
+                      setFeedback({
+                        type: 'ok',
+                        text: next
+                          ? 'Mode Simulasi Jam Buka diaktifkan. Layanan peminjaman dibuka untuk uji coba.'
+                          : 'Mode Simulasi Jam Buka dinonaktifkan. Sistem kembali mengikuti jadwal operasional WIB.',
+                      });
+                    }}
+                    className={`shrink-0 rounded-lg px-4 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      operationalStatus.isSimulationOpen
+                        ? 'bg-[#0D5C3B] text-white hover:bg-[#082E1F]'
+                        : 'border border-[#0D5C3B] bg-white text-[#0D5C3B] hover:bg-[#EBF4EF]'
+                    }`}
+                  >
+                    {operationalStatus.isSimulationOpen
+                      ? 'Mode Simulasi Aktif (Matikan)'
+                      : 'Aktifkan Mode Simulasi Jam Buka'}
+                  </button>
                 </div>
 
                 <form

@@ -176,6 +176,7 @@ export interface LibrarySettings {
 
 export interface OperationalStatus {
   isOpenNow: boolean;
+  isSimulationOpen?: boolean;
   jakartaTimeStr: string;
   jakartaDateStr: string;
   currentDayName: string;

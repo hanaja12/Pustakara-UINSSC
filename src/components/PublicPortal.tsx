@@ -20,6 +20,7 @@ import type {
   UserProfile,
 } from '../types.ts';
 import type { AuthModalTab } from './AuthModal.tsx';
+import { BookCover } from './BookCover.tsx';
 import { UniversityLogo } from './UniversityLogo.tsx';
 
 interface PublicPortalProps {
@@ -267,7 +268,9 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                   <span className="font-mono tabular-nums">{operationalStatus.jakartaTimeStr}</span>
                 </p>
                 <p className="mt-0.5 text-sm font-semibold">
-                  {operationalStatus.isOpenNow
+                  {operationalStatus.isSimulationOpen
+                    ? 'Mode Simulasi Jam Buka Aktif (Layanan Demo 24 Jam)'
+                    : operationalStatus.isOpenNow
                     ? `Layanan Peminjaman Buka (${operationalStatus.todayHoursLabel})`
                     : `Layanan Peminjaman Tutup (${operationalStatus.todayHoursLabel})`}
                 </p>
@@ -453,11 +456,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                     onClick={() => onSelectBook(book)}
                     className="flex w-full items-center gap-4 py-3.5 text-left hover:bg-[#FAF8F3] px-2 rounded-lg transition-colors"
                   >
-                    <img
-                      src={book.cover_image}
-                      alt={book.title}
-                      referrerPolicy="no-referrer"
-                      className="h-16 w-12 shrink-0 rounded object-cover border border-[#EDE8DC]"
+                    <BookCover
+                      book={book}
+                      size="xs"
+                      className="h-16 w-12 shrink-0"
                     />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-semibold text-[#082E1F]">{book.title}</p>
@@ -498,11 +500,10 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                     onClick={() => onSelectBook(book)}
                     className="flex w-full items-center gap-4 py-3.5 text-left hover:bg-[#FAF8F3] px-2 rounded-lg transition-colors"
                   >
-                    <img
-                      src={book.cover_image}
-                      alt={book.title}
-                      referrerPolicy="no-referrer"
-                      className="h-16 w-12 shrink-0 rounded object-cover border border-[#EDE8DC]"
+                    <BookCover
+                      book={book}
+                      size="xs"
+                      className="h-16 w-12 shrink-0"
                     />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-semibold text-[#082E1F]">{book.title}</p>
@@ -601,12 +602,11 @@ export const PublicPortal: React.FC<PublicPortalProps> = ({
                 onClick={() => onSelectBook(book)}
                 className="group flex cursor-pointer flex-col overflow-hidden rounded-xl border border-[#E2DCCE] bg-[#FFFFFF] transition-colors hover:border-[#0D5C3B]/50"
               >
-                <div className="aspect-[4/3] w-full overflow-hidden bg-[#F4F0E6]">
-                  <img
-                    src={book.cover_image}
-                    alt={book.title}
-                    referrerPolicy="no-referrer"
-                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                <div className="flex items-center justify-center bg-[#F4F0E6] px-6 py-5 border-b border-[#EDE8DC]">
+                  <BookCover
+                    book={book}
+                    size="md"
+                    className="aspect-[3/4] w-36 transition-transform duration-300 group-hover:-translate-y-1 shadow-md"
                   />
                 </div>
                 <div className="flex flex-1 flex-col justify-between p-4">

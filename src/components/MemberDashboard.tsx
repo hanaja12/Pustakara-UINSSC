@@ -43,6 +43,7 @@ import type {
   StudyProgramItem,
   UserProfile,
 } from '../types.ts';
+import { BookCover } from './BookCover.tsx';
 import { FineStatusIndicator, LoanStatusIndicator } from './StatusBadge.tsx';
 import { UniversityLogo } from './UniversityLogo.tsx';
 
@@ -84,6 +85,7 @@ interface MemberDashboardProps {
   onAddToBasket: (book: BookItem) => void;
   onRemoveFromBasket: (bookId: number) => void;
   onClearBasket: () => void;
+  requestedMenu?: { menu: MemberMenu; nonce: number } | null;
 }
 
 export const MemberDashboard: React.FC<MemberDashboardProps> = ({
@@ -102,6 +104,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   onAddToBasket,
   onRemoveFromBasket,
   onClearBasket,
+  requestedMenu,
 }) => {
   const [activeMenu, setActiveMenu] = useState<MemberMenu>('beranda');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -147,6 +150,13 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
     setProfileFaculty(user.faculty);
     setProfileProdi(user.study_program);
   }, [user]);
+
+  useEffect(() => {
+    if (requestedMenu) {
+      setActiveMenu(requestedMenu.menu);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [requestedMenu]);
 
   const activeStatuses = useMemo(
     () => new Set(['Menunggu', 'Disetujui', 'Siap Diambil', 'Sedang Dipinjam', 'Terlambat']),
@@ -932,11 +942,16 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                 </div>
               </div>
 
-              {!operationalStatus.isOpenNow && (
+              {operationalStatus.isSimulationOpen ? (
+                <div className="rounded-xl border border-[#0D5C3B]/30 bg-[#EBF4EF] px-4 py-3 text-xs font-medium text-[#082E1F]">
+                  Mode Simulasi Jam Buka aktif — layanan pengajuan peminjaman dibuka untuk keperluan uji
+                  coba/demo.
+                </div>
+              ) : !operationalStatus.isOpenNow ? (
                 <div className="rounded-xl border border-[#B91C1C]/30 bg-[#FEF2F2] px-4 py-3 text-xs font-medium text-[#991B1B]">
                   {operationalStatus.reason}
                 </div>
-              )}
+              ) : null}
 
               {/* Basket Pengajuan */}
               {basket.length > 0 && (
@@ -1063,12 +1078,18 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
                     >
                       <div>
                         <div className="flex gap-3.5">
-                          <img
-                            src={book.cover_image}
-                            alt={book.title}
-                            referrerPolicy="no-referrer"
-                            className="h-24 w-18 shrink-0 rounded border border-[#EDE8DC] object-cover"
-                          />
+                          <button
+                            type="button"
+                            onClick={() => onSelectBook(book)}
+                            className="shrink-0 text-left"
+                            aria-label={`Lihat detail ${book.title}`}
+                          >
+                            <BookCover
+                              book={book}
+                              size="sm"
+                              className="h-24 w-[70px] shrink-0"
+                            />
+                          </button>
                           <div className="min-w-0 flex-1">
                             <p className="text-[11px] text-[#57685F] truncate">
                               {book.category_name} · {book.publish_year}

@@ -36,24 +36,13 @@ export function formatDateTimeWib(iso: string | null | undefined): string {
 }
 
 export const COVER_OPTIONS = [
-  {
-    label: 'Sampul Pendidikan & Keguruan',
-    value: '/src/assets/images/cover_pendidikan_islam_1797129585034.jpg',
-  },
-  {
-    label: 'Sampul Studi Keislaman',
-    value: '/src/assets/images/cover_studi_keislaman_1797129584588.jpg',
-  },
-  {
-    label: 'Sampul Syariah & Ekonomi',
-    value: '/src/assets/images/cover_syariah_ekonomi_1797129584981.jpg',
-  },
-  {
-    label: 'Sampul Teknologi Informasi',
-    value: '/src/assets/images/cover_teknologi_informasi_1797129586453.jpg',
-  },
-  {
-    label: 'Sampul Karya Ilmiah',
-    value: '/src/assets/images/cover_karya_ilmiah_1797129585781.jpg',
-  },
+  { label: 'Otomatis Sesuai Kategori (SVG)', value: 'svg:auto' },
+  { label: 'Sampul Pendidikan & Keguruan (SVG)', value: 'svg:cat-1' },
+  { label: 'Sampul Studi Keislaman (SVG)', value: 'svg:cat-2' },
+  { label: 'Sampul Syariah & Hukum (SVG)', value: 'svg:cat-3' },
+  { label: 'Sampul Ekonomi & Bisnis (SVG)', value: 'svg:cat-4' },
+  { label: 'Sampul Ushuluddin, Adab & Dakwah (SVG)', value: 'svg:cat-5' },
+  { label: 'Sampul Teknologi Informasi (SVG)', value: 'svg:cat-6' },
+  { label: 'Sampul Pengetahuan Umum (SVG)', value: 'svg:cat-7' },
+  { label: 'Sampul Koleksi Karya Ilmiah (SVG)', value: 'svg:cat-8' },
 ];
