@@ -131,9 +131,14 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
 
   const loadMemberData = useCallback(async () => {
     try {
-      setLoans(getMyLoans());
-      setNotifications(getMyNotifications());
-      setChangeRequests(getMyBorrowerChanges());
+      const [loansData, notifsData, changesData] = await Promise.all([
+        getMyLoans(),
+        getMyNotifications(),
+        getMyBorrowerChanges(),
+      ]);
+      setLoans(loansData);
+      setNotifications(notifsData);
+      setChangeRequests(changesData);
     } catch (err) {
       console.error(err);
     } finally {
@@ -261,7 +266,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
     setFeedback(null);
     setSubmittingLoan(true);
     try {
-      createLoan({
+      await createLoan({
         bookIds: basket.map((b) => b.id),
         notes: loanNotes || undefined,
       });
@@ -286,7 +291,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   async function handleCancelLoan(loanId: number) {
     setFeedback(null);
     try {
-      cancelLoan(loanId);
+      await cancelLoan(loanId);
       await Promise.all([loadMemberData(), onRefreshGlobal()]);
       setFeedback({ type: 'ok', text: 'Pengajuan peminjaman berhasil dibatalkan.' });
     } catch (err) {
@@ -300,7 +305,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   async function handleRespondChangeRequest(reqId: number, accept: boolean) {
     setFeedback(null);
     try {
-      respondBorrowerChange(reqId, accept);
+      await respondBorrowerChange(reqId, accept);
       await Promise.all([loadMemberData(), onRefreshGlobal()]);
       setFeedback({
         type: 'ok',
@@ -317,13 +322,13 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
   }
 
   async function handleMarkRead(id: number) {
-    markNotificationRead(id);
     setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: 1 } : n)));
+    await markNotificationRead(id);
   }
 
   async function handleMarkAllRead() {
-    markAllNotificationsRead();
     setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+    await markAllNotificationsRead();
   }
 
   async function handleSaveProfile(e: React.FormEvent) {
@@ -331,7 +336,7 @@ export const MemberDashboard: React.FC<MemberDashboardProps> = ({
     setSavingProfile(true);
     setFeedback(null);
     try {
-      const updatedUser = updateProfile({
+      const updatedUser = await updateProfile({
         full_name: profileName,
         faculty: profileFaculty,
         study_program: profileProdi,

@@ -1,3 +1,16 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
 import type {
   AdminDashboardStats,
   BookItem,
@@ -14,6 +27,7 @@ import type {
   UserProfile,
   UserRole,
 } from '../types.ts';
+import { db, handleFirestoreError, OperationType } from './firebase.ts';
 import { SEED_BOOKS, SEED_CATEGORIES, SEED_SETTINGS, SEED_STUDY_PROGRAMS } from './seedData.ts';
 import {
   calculateDueDate,
@@ -24,12 +38,13 @@ import {
   getJakartaParts,
 } from './timeUtils.ts';
 
-const DB_STORAGE_KEY = 'pustakara_uinssc_db_v2';
-const SESSION_STORAGE_KEY = 'pustakara_uinssc_session_v2';
-const SIMULATION_OPEN_KEY = 'pustakara_uinssc_sim_open_v1';
+const SESSION_STORAGE_KEY = 'pustakara_uinssc_session_uid';
+const SEED_VERSION = 2;
 
 interface StoredUser extends UserProfile {
   password_hash: string;
+  recovery_pin_hash: string;
+  updated_at?: string;
 }
 
 interface StoredLoanItem extends LoanItemDetail {
@@ -72,79 +87,25 @@ interface StoredNotification extends NotificationItem {
   dedup_key: string | null;
 }
 
-interface LocalDatabase {
-  users: StoredUser[];
-  categories: CategoryItem[];
-  study_programs: StudyProgramItem[];
-  books: BookItem[];
-  loans: StoredLoan[];
-  loan_items: StoredLoanItem[];
-  borrower_changes: StoredBorrowerChange[];
-  notifications: StoredNotification[];
-  loan_history: LoanHistoryLog[];
-  settings: LibrarySettings;
-  nextIds: {
-    user: number;
-    category: number;
-    study_program: number;
-    book: number;
-    loan: number;
-    loan_item: number;
-    borrower_change: number;
-    notification: number;
-    history: number;
-  };
+interface CounterDoc {
+  user: number;
+  category: number;
+  study_program: number;
+  book: number;
+  loan: number;
+  loan_item: number;
+  borrower_change: number;
+  notification: number;
+  history: number;
 }
 
-let memoryFallbackDb: LocalDatabase | null = null;
-let memoryFallbackSessionUserId: number | null = null;
-let memorySimulationOpen = false;
+type CounterKey = keyof CounterDoc;
 
-export function getSimulationOpenMode(): boolean {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = window.localStorage.getItem(SIMULATION_OPEN_KEY);
-      if (raw !== null) return raw === '1';
-    }
-  } catch {
-    // Fallback to memory flag
-  }
-  return memorySimulationOpen;
-}
+let memorySessionUserId: number | null = null;
+let cachedSimulationOpen = false;
+let seedPromise: Promise<void> | null = null;
 
-export function setSimulationOpenMode(enabled: boolean): OperationalStatus {
-  memorySimulationOpen = enabled;
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      if (enabled) {
-        window.localStorage.setItem(SIMULATION_OPEN_KEY, '1');
-      } else {
-        window.localStorage.removeItem(SIMULATION_OPEN_KEY);
-      }
-    }
-  } catch {
-    // Ignore storage error
-  }
-  const db = loadDb();
-  return getEffectiveOperationalStatus(db.settings.hours);
-}
-
-function getEffectiveOperationalStatus(hours: DayOperationalConfig[]): OperationalStatus {
-  const base = evaluateOperationalStatus(hours);
-  if (getSimulationOpenMode()) {
-    return {
-      ...base,
-      isOpenNow: true,
-      isSimulationOpen: true,
-      todayHoursLabel: 'Mode Simulasi Buka (Demo)',
-      reason:
-        'Mode Simulasi Jam Buka aktif — layanan pengajuan peminjaman dibuka untuk keperluan uji coba/demo.',
-    };
-  }
-  return { ...base, isSimulationOpen: false };
-}
-
-// Pure TypeScript SHA-256 for browser-universal password hashing without external/backend deps
+// Pure TypeScript SHA-256 for browser-universal salted hashing (password & 6-digit recovery PIN)
 function sha256Hex(message: string): string {
   const bytes = new TextEncoder().encode(message);
   const K = new Uint32Array([
@@ -228,106 +189,67 @@ function createSalt(): string {
   return Math.random().toString(16).slice(2) + Date.now().toString(16);
 }
 
-function hashPasswordClient(password: string): string {
+function hashSecretClient(secret: string): string {
   const salt = createSalt();
-  return `sha256:${salt}:${sha256Hex(`${salt}:${password}`)}`;
+  return `sha256:${salt}:${sha256Hex(`${salt}:${secret}`)}`;
 }
 
-function verifyPasswordClient(password: string, stored: string): boolean {
+function verifySecretClient(secret: string, stored: string): boolean {
+  if (!stored) return false;
   const parts = stored.split(':');
   if (parts.length !== 3 || parts[0] !== 'sha256') return false;
   const [, salt, hash] = parts;
-  return sha256Hex(`${salt}:${password}`) === hash;
+  return sha256Hex(`${salt}:${secret}`) === hash;
 }
 
-function buildInitialDb(): LocalDatabase {
-  return {
-    users: [],
-    categories: SEED_CATEGORIES.map((c) => ({ ...c, subfields: [...c.subfields] })),
-    study_programs: SEED_STUDY_PROGRAMS.map((sp) => ({ ...sp })),
-    books: SEED_BOOKS.map((b) => ({ ...b })),
-    loans: [],
-    loan_items: [],
-    borrower_changes: [],
-    notifications: [],
-    loan_history: [],
-    settings: {
-      ...SEED_SETTINGS,
-      hours: SEED_SETTINGS.hours.map((h) => ({ ...h })),
-    },
-    nextIds: {
-      user: 1,
-      category: SEED_CATEGORIES.length + 1,
-      study_program: SEED_STUDY_PROGRAMS.length + 1,
-      book: SEED_BOOKS.length + 1,
-      loan: 1,
-      loan_item: 1,
-      borrower_change: 1,
-      notification: 1,
-      history: 1,
-    },
-  };
+function isValidRecoveryPin(pin: string): boolean {
+  return /^\d{6}$/.test((pin || '').trim());
 }
 
-function loadDb(): LocalDatabase {
-  if (memoryFallbackDb) return memoryFallbackDb;
-  try {
-    const raw = window.localStorage.getItem(DB_STORAGE_KEY);
-    if (!raw) {
-      const initial = buildInitialDb();
-      saveDb(initial);
-      return initial;
-    }
-    const parsed = JSON.parse(raw) as LocalDatabase;
-    if (!parsed || !Array.isArray(parsed.books) || !Array.isArray(parsed.categories)) {
-      const initial = buildInitialDb();
-      saveDb(initial);
-      return initial;
-    }
-    return parsed;
-  } catch {
-    if (!memoryFallbackDb) memoryFallbackDb = buildInitialDb();
-    return memoryFallbackDb;
-  }
-}
-
-function saveDb(db: LocalDatabase): void {
-  memoryFallbackDb = db;
-  try {
-    window.localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(db));
-  } catch {
-    // Fallback remains in memory if storage quota exceeded
-  }
-}
-
+// Ephemeral session user ID (only stores active session UID in sessionStorage, NOT app data)
 function getSessionUserId(): number | null {
-  if (memoryFallbackSessionUserId !== null) return memoryFallbackSessionUserId;
+  if (memorySessionUserId !== null) return memorySessionUserId;
   try {
-    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const id = Number(raw);
-    return Number.isFinite(id) ? id : null;
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const id = Number(raw);
+      return Number.isInteger(id) && id > 0 ? id : null;
+    }
   } catch {
-    return memoryFallbackSessionUserId;
+    return memorySessionUserId;
   }
+  return null;
 }
 
 function setSessionUserId(id: number | null): void {
-  memoryFallbackSessionUserId = id;
+  memorySessionUserId = id;
   try {
-    if (id === null) {
-      window.localStorage.removeItem(SESSION_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(SESSION_STORAGE_KEY, String(id));
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      if (id === null) {
+        window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      } else {
+        window.sessionStorage.setItem(SESSION_STORAGE_KEY, String(id));
+      }
     }
   } catch {
-    // Ignore storage restriction
+    // Fallback remains in memory
   }
 }
 
-function stripPassword(u: StoredUser): UserProfile {
-  const { password_hash: _ph, ...safe } = u;
-  return safe;
+function stripSecrets(u: StoredUser): UserProfile {
+  return {
+    id: u.id,
+    role: u.role,
+    full_name: u.full_name,
+    identifier: u.identifier,
+    faculty: u.faculty,
+    study_program: u.study_program,
+    email: u.email || '',
+    phone: u.phone || '',
+    is_active: u.is_active,
+    created_at: u.created_at,
+  };
 }
 
 function formatRupiahLocal(amount: number): string {
@@ -355,46 +277,384 @@ function formatDateTimeWibLocal(iso: string | null | undefined): string {
   return `${datePart}, ${timePart} WIB`;
 }
 
-function getActiveLoanItemCount(db: LocalDatabase, userId: number): number {
+function buildEffectiveOperationalStatus(
+  hours: DayOperationalConfig[],
+  simulationOpen: boolean
+): OperationalStatus {
+  const base = evaluateOperationalStatus(hours);
+  if (simulationOpen) {
+    return {
+      ...base,
+      isOpenNow: true,
+      isSimulationOpen: true,
+      todayHoursLabel: 'Mode Simulasi Buka (Demo)',
+      reason:
+        'Mode Simulasi Jam Buka aktif — layanan pengajuan peminjaman dibuka untuk keperluan uji coba/demo.',
+    };
+  }
+  return { ...base, isSimulationOpen: false };
+}
+
+function sanitizeSettingsForRules(settings: LibrarySettings): LibrarySettings {
+  return {
+    hours: settings.hours.slice(0, 7).map((h) => ({
+      dayIndex: Number(h.dayIndex),
+      dayName: String(h.dayName),
+      isOpen: Boolean(h.isOpen),
+      openTime: String(h.openTime || '08:00').slice(0, 5),
+      closeTime: String(h.closeTime || '16:00').slice(0, 5),
+    })),
+    max_books_per_user: Math.max(1, Math.min(20, Math.floor(Number(settings.max_books_per_user)))),
+    loan_duration_days: Math.max(1, Math.min(60, Math.floor(Number(settings.loan_duration_days)))),
+    fine_per_book_per_day: Math.max(
+      0,
+      Math.min(100000, Math.floor(Number(settings.fine_per_book_per_day)))
+    ),
+    return_cutoff_time: String(settings.return_cutoff_time || '16:00').slice(0, 5),
+    official_logo_data_url: settings.official_logo_data_url ?? null,
+    simulation_open_mode: Boolean(settings.simulation_open_mode),
+    updated_at: settings.updated_at || new Date().toISOString(),
+  };
+}
+
+function getDefaultCounters(): CounterDoc {
+  return {
+    user: 1,
+    category: SEED_CATEGORIES.length + 1,
+    study_program: SEED_STUDY_PROGRAMS.length + 1,
+    book: SEED_BOOKS.length + 1,
+    loan: 1,
+    loan_item: 1,
+    borrower_change: 1,
+    notification: 1,
+    history: 1,
+  };
+}
+
+async function allocateIds(
+  counts: Partial<Record<CounterKey, number>>
+): Promise<Partial<Record<CounterKey, number[]>>> {
+  const countersRef = doc(db, 'meta', 'counters');
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(countersRef);
+      const current: CounterDoc = snap.exists()
+        ? { ...getDefaultCounters(), ...(snap.data() as Partial<CounterDoc>) }
+        : getDefaultCounters();
+
+      const next: CounterDoc = { ...current };
+      const allocated: Partial<Record<CounterKey, number[]>> = {};
+
+      (Object.keys(counts) as CounterKey[]).forEach((key) => {
+        const qty = counts[key] || 0;
+        if (qty <= 0) return;
+        const start = Number(current[key] || 1);
+        const ids: number[] = [];
+        for (let i = 0; i < qty; i++) {
+          ids.push(start + i);
+        }
+        allocated[key] = ids;
+        next[key] = start + qty;
+      });
+
+      tx.set(countersRef, next);
+      return allocated;
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'meta/counters');
+  }
+}
+
+async function ensureFirestoreSeeded(): Promise<void> {
+  if (seedPromise) return seedPromise;
+  seedPromise = (async () => {
+    const seedRef = doc(db, 'meta', 'seed');
+    try {
+      const seedSnap = await getDoc(seedRef);
+      if (seedSnap.exists() && seedSnap.data()?.seeded === true) {
+        return;
+      }
+
+      const [existingCats, existingProdis, existingBooks, existingSettings, existingCounters] =
+        await Promise.all([
+          getDocs(collection(db, 'categories')),
+          getDocs(collection(db, 'study_programs')),
+          getDocs(collection(db, 'books')),
+          getDoc(doc(db, 'settings', 'library')),
+          getDoc(doc(db, 'meta', 'counters')),
+        ]);
+
+      const catIds = new Set(existingCats.docs.map((d) => d.id));
+      const prodiIds = new Set(existingProdis.docs.map((d) => d.id));
+      const bookIds = new Set(existingBooks.docs.map((d) => d.id));
+
+      const nowIso = new Date().toISOString();
+      const batch = writeBatch(db);
+
+      for (const cat of SEED_CATEGORIES) {
+        if (catIds.has(String(cat.id))) continue;
+        batch.set(doc(db, 'categories', String(cat.id)), {
+          id: cat.id,
+          name: cat.name,
+          subfields: [...cat.subfields],
+          description: cat.description,
+          created_at: cat.created_at || nowIso,
+        });
+      }
+
+      for (const sp of SEED_STUDY_PROGRAMS) {
+        if (prodiIds.has(String(sp.id))) continue;
+        batch.set(doc(db, 'study_programs', String(sp.id)), {
+          id: sp.id,
+          faculty: sp.faculty,
+          name: sp.name,
+          code: sp.code,
+          created_at: sp.created_at || nowIso,
+        });
+      }
+
+      for (const b of SEED_BOOKS) {
+        if (bookIds.has(String(b.id))) continue;
+        batch.set(doc(db, 'books', String(b.id)), {
+          id: b.id,
+          book_code: b.book_code,
+          isbn: b.isbn,
+          title: b.title,
+          author: b.author,
+          publisher: b.publisher,
+          publish_year: b.publish_year,
+          category_id: b.category_id,
+          category_name: b.category_name || '-',
+          subfield: b.subfield,
+          study_program: b.study_program,
+          classification_no: b.classification_no,
+          shelf_location: b.shelf_location,
+          total_stock: b.total_stock,
+          available_stock: b.available_stock,
+          cover_image: b.cover_image || 'svg:auto',
+          description: b.description || '',
+          borrow_count: b.borrow_count || 0,
+          created_at: b.created_at || nowIso,
+          updated_at: b.updated_at || nowIso,
+        });
+      }
+
+      if (!existingSettings.exists()) {
+        batch.set(
+          doc(db, 'settings', 'library'),
+          sanitizeSettingsForRules({
+            ...SEED_SETTINGS,
+            simulation_open_mode: false,
+            updated_at: nowIso,
+          })
+        );
+      }
+
+      if (!existingCounters.exists()) {
+        batch.set(doc(db, 'meta', 'counters'), getDefaultCounters());
+      }
+
+      batch.set(seedRef, {
+        seeded: true,
+        seed_version: SEED_VERSION,
+        seeded_at: nowIso,
+      });
+
+      await batch.commit();
+    } catch (err) {
+      seedPromise = null;
+      handleFirestoreError(err, OperationType.WRITE, 'meta/seed');
+    }
+  })();
+  return seedPromise;
+}
+
+async function fetchSettings(): Promise<LibrarySettings> {
+  const ref = doc(db, 'settings', 'library');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const defaults = sanitizeSettingsForRules({
+        ...SEED_SETTINGS,
+        simulation_open_mode: false,
+        updated_at: new Date().toISOString(),
+      });
+      await setDoc(ref, defaults);
+      cachedSimulationOpen = false;
+      return defaults;
+    }
+    const data = snap.data() as LibrarySettings;
+    cachedSimulationOpen = Boolean(data.simulation_open_mode);
+    return {
+      ...SEED_SETTINGS,
+      ...data,
+      official_logo_data_url: data.official_logo_data_url ?? null,
+      simulation_open_mode: Boolean(data.simulation_open_mode),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'settings/library');
+  }
+}
+
+async function fetchAllCollection<T>(colName: string): Promise<T[]> {
+  try {
+    const snap = await getDocs(collection(db, colName));
+    return snap.docs.map((d) => d.data() as T);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, colName);
+  }
+}
+
+async function fetchUserById(uid: number): Promise<StoredUser | null> {
+  try {
+    const snap = await getDoc(doc(db, 'users', String(uid)));
+    return snap.exists() ? (snap.data() as StoredUser) : null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+  }
+}
+
+async function requireActiveUser(): Promise<StoredUser> {
+  const uid = getSessionUserId();
+  if (uid === null) {
+    throw new Error('Silakan masuk terlebih dahulu untuk melanjutkan.');
+  }
+  const user = await fetchUserById(uid);
+  if (!user || user.is_active !== 1) {
+    setSessionUserId(null);
+    throw new Error('Sesi Anda telah berakhir. Silakan masuk kembali.');
+  }
+  return user;
+}
+
+async function requireAdminUser(): Promise<StoredUser> {
+  const user = await requireActiveUser();
+  if (user.role !== 'admin') {
+    throw new Error('Anda tidak memiliki hak akses untuk membuka halaman atau fitur ini.');
+  }
+  return user;
+}
+
+function getActiveLoanItemCountFromArrays(
+  loans: StoredLoan[],
+  loanItems: StoredLoanItem[],
+  userId: number
+): number {
   const activeSet = new Set(['Menunggu', 'Disetujui', 'Siap Diambil', 'Sedang Dipinjam', 'Terlambat']);
   const activeLoanIds = new Set(
-    db.loans.filter((l) => l.user_id === userId && activeSet.has(l.status)).map((l) => l.id)
+    loans.filter((l) => l.user_id === userId && activeSet.has(l.status)).map((l) => l.id)
   );
-  return db.loan_items.filter((li) => activeLoanIds.has(li.loan_id)).length;
+  return loanItems.filter((li) => activeLoanIds.has(li.loan_id)).length;
 }
 
-function insertNotificationIfUnique(
-  db: LocalDatabase,
-  payload: Omit<StoredNotification, 'id'>
-): void {
-  if (payload.dedup_key && db.notifications.some((n) => n.dedup_key === payload.dedup_key)) {
-    return;
-  }
-  const id = db.nextIds.notification++;
-  db.notifications.push({ ...payload, id });
+function hydrateLoansList(
+  rawLoans: StoredLoan[],
+  users: StoredUser[],
+  loanItems: StoredLoanItem[],
+  historyLogs: LoanHistoryLog[],
+  borrowerChanges: StoredBorrowerChange[]
+): LoanRecord[] {
+  return [...rawLoans]
+    .sort((a, b) => b.id - a.id)
+    .map((l) => {
+      const u = users.find((usr) => usr.id === l.user_id);
+      const items = loanItems.filter((li) => li.loan_id === l.id);
+      const history = historyLogs
+        .filter((h) => h.loan_id === l.id)
+        .sort((a, b) => b.id - a.id)
+        .map((h) => ({
+          ...h,
+          actor_name:
+            h.actor_name || users.find((usr) => usr.id === h.actor_id)?.full_name || 'Sistem',
+        }));
+
+      const pendingRaw = borrowerChanges
+        .filter((bc) => bc.loan_id === l.id && bc.status === 'Menunggu Konfirmasi')
+        .sort((a, b) => b.id - a.id)[0];
+
+      const pendingChange = pendingRaw
+        ? {
+            ...pendingRaw,
+            from_user_name: users.find((x) => x.id === pendingRaw.from_user_id)?.full_name,
+            to_user_name: users.find((x) => x.id === pendingRaw.to_user_id)?.full_name,
+            to_user_identifier: users.find((x) => x.id === pendingRaw.to_user_id)?.identifier,
+          }
+        : null;
+
+      return {
+        id: l.id,
+        loan_code: l.loan_code,
+        user_id: l.user_id,
+        borrower_name: u?.full_name || 'Pengguna',
+        borrower_identifier: u?.identifier || '-',
+        borrower_role: u?.role || 'mahasiswa',
+        borrower_faculty: u?.faculty || '-',
+        borrower_study_program: u?.study_program || '-',
+        borrower_email: u?.email || '-',
+        borrower_phone: u?.phone || '-',
+        status: l.status,
+        requested_at: l.requested_at,
+        approved_at: l.approved_at ?? null,
+        ready_at: l.ready_at ?? null,
+        borrowed_at: l.borrowed_at ?? null,
+        due_at: l.due_at ?? null,
+        returned_at: l.returned_at ?? null,
+        fine_amount: l.fine_amount,
+        fine_status: l.fine_status,
+        fine_paid_at: l.fine_paid_at ?? null,
+        notes: l.notes ?? null,
+        rejection_reason: l.rejection_reason ?? null,
+        updated_at: l.updated_at,
+        items,
+        history,
+        pending_change_request: pendingChange,
+      };
+    });
 }
 
-function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
-  let mutated = false;
+async function syncLoansAndNotificationsFirestore(targetUserId?: number): Promise<void> {
+  const settings = await fetchSettings();
+  const [users, loans, loanItems, notifications] = await Promise.all([
+    fetchAllCollection<StoredUser>('users'),
+    targetUserId
+      ? getDocs(query(collection(db, 'loans'), where('user_id', '==', targetUserId))).then((s) =>
+          s.docs.map((d) => d.data() as StoredLoan)
+        )
+      : fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+    targetUserId
+      ? getDocs(
+          query(collection(db, 'notifications'), where('user_id', '==', targetUserId))
+        ).then((s) => s.docs.map((d) => d.data() as StoredNotification))
+      : fetchAllCollection<StoredNotification>('notifications'),
+  ]);
+
   const now = new Date();
   const nowIso = now.toISOString();
   const todayParts = getJakartaParts(now);
-  const settings = db.settings;
 
-  for (const loan of db.loans) {
+  const loanUpdates: Array<{ id: number; data: Record<string, unknown> }> = [];
+  const itemUpdates: Array<{ id: number; data: Record<string, unknown> }> = [];
+  const historyCreates: Array<Omit<LoanHistoryLog, 'id'>> = [];
+  const notifCreates: Array<Omit<StoredNotification, 'id'>> = [];
+  const existingDedupKeys = new Set(
+    notifications.map((n) => n.dedup_key).filter((k): k is string => Boolean(k))
+  );
+
+  for (const loan of loans) {
     if ((loan.status !== 'Sedang Dipinjam' && loan.status !== 'Terlambat') || !loan.due_at) {
       continue;
     }
 
-    const borrower = db.users.find((u) => u.id === loan.user_id);
+    const borrower = users.find((u) => u.id === loan.user_id);
     if (!borrower) continue;
 
-    const items = db.loan_items.filter(
+    const items = loanItems.filter(
       (li) => li.loan_id === loan.id && (li.status === 'Sedang Dipinjam' || li.status === 'Terlambat')
     );
     if (items.length === 0) continue;
 
-    const bookTitles = items.map((i) => i.title).join('; ');
+    const bookTitles = items.map((i) => i.title).join('; ').slice(0, 580);
     const dueDateStr = formatJakartaDateLong(loan.due_at);
     const dueTimeStr = `${settings.return_cutoff_time.replace(':', '.')} WIB`;
 
@@ -415,8 +675,7 @@ function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
         loan.fine_status !== nextFineStatus
       ) {
         if (loan.status !== 'Terlambat') {
-          db.loan_history.push({
-            id: db.nextIds.history++,
+          historyCreates.push({
             loan_id: loan.id,
             actor_id: null,
             actor_name: 'Sistem',
@@ -427,29 +686,38 @@ function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
             created_at: nowIso,
           });
         }
-        loan.status = 'Terlambat';
-        loan.fine_amount = fineAmount;
-        loan.fine_status = nextFineStatus;
-        loan.updated_at = nowIso;
-
+        loanUpdates.push({
+          id: loan.id,
+          data: {
+            status: 'Terlambat',
+            fine_amount: fineAmount,
+            fine_status: nextFineStatus,
+            updated_at: nowIso,
+          },
+        });
         const perBookFine = daysLate * settings.fine_per_book_per_day;
         for (const it of items) {
-          it.status = 'Terlambat';
-          it.fine_amount = perBookFine;
+          itemUpdates.push({
+            id: it.id,
+            data: { status: 'Terlambat', fine_amount: perBookFine },
+          });
         }
-        mutated = true;
       }
 
       const dedupKey = `Terlambat:${loan.id}:${todayParts.isoDate}`;
-      if (!db.notifications.some((n) => n.dedup_key === dedupKey)) {
+      if (!existingDedupKeys.has(dedupKey)) {
+        existingDedupKeys.add(dedupKey);
         const fineLabel = `${formatRupiahLocal(fineAmount)} (${nextFineStatus})`;
-        insertNotificationIfUnique(db, {
+        notifCreates.push({
           user_id: loan.user_id,
           loan_id: loan.id,
           type: 'Terlambat',
           dedup_key: dedupKey,
           title: `Keterlambatan Pengembalian (${loan.loan_code})`,
-          message: `Peminjaman atas nama ${borrower.full_name} untuk buku "${bookTitles}" telah melewati batas pengembalian pada ${dueDateStr} pukul ${dueTimeStr}. Denda berjalan: ${fineLabel}.`,
+          message: `Peminjaman atas nama ${borrower.full_name} untuk buku "${bookTitles}" telah melewati batas pengembalian pada ${dueDateStr} pukul ${dueTimeStr}. Denda berjalan: ${fineLabel}.`.slice(
+            0,
+            980
+          ),
           borrower_name: borrower.full_name,
           book_title: bookTitles,
           due_date_str: dueDateStr,
@@ -459,20 +727,23 @@ function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
           is_read: 0,
           created_at: nowIso,
         });
-        mutated = true;
       }
     } else {
       const daysDiff = calendarDaysUntilDue(todayParts.isoDate, loan.due_at);
       if (daysDiff === 2) {
         const key = `H-2:${loan.id}`;
-        if (!db.notifications.some((n) => n.dedup_key === key)) {
-          insertNotificationIfUnique(db, {
+        if (!existingDedupKeys.has(key)) {
+          existingDedupKeys.add(key);
+          notifCreates.push({
             user_id: loan.user_id,
             loan_id: loan.id,
             type: 'H-2',
             dedup_key: key,
             title: `Pengingat H-2 Pengembalian (${loan.loan_code})`,
-            message: `Pengingat 2 hari sebelum batas pengembalian untuk ${borrower.full_name}. Harap mengembalikan buku "${bookTitles}" paling lambat ${dueDateStr} pukul ${dueTimeStr}.`,
+            message: `Pengingat 2 hari sebelum batas pengembalian untuk ${borrower.full_name}. Harap mengembalikan buku "${bookTitles}" paling lambat ${dueDateStr} pukul ${dueTimeStr}.`.slice(
+              0,
+              980
+            ),
             borrower_name: borrower.full_name,
             book_title: bookTitles,
             due_date_str: dueDateStr,
@@ -482,18 +753,21 @@ function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
             is_read: 0,
             created_at: nowIso,
           });
-          mutated = true;
         }
       } else if (daysDiff === 1) {
         const key = `H-1:${loan.id}`;
-        if (!db.notifications.some((n) => n.dedup_key === key)) {
-          insertNotificationIfUnique(db, {
+        if (!existingDedupKeys.has(key)) {
+          existingDedupKeys.add(key);
+          notifCreates.push({
             user_id: loan.user_id,
             loan_id: loan.id,
             type: 'H-1',
             dedup_key: key,
             title: `Pengingat H-1 Pengembalian (${loan.loan_code})`,
-            message: `Besok adalah batas pengembalian buku "${bookTitles}" atas nama ${borrower.full_name} (${dueDateStr} pukul ${dueTimeStr}).`,
+            message: `Besok adalah batas pengembalian buku "${bookTitles}" atas nama ${borrower.full_name} (${dueDateStr} pukul ${dueTimeStr}).`.slice(
+              0,
+              980
+            ),
             borrower_name: borrower.full_name,
             book_title: bookTitles,
             due_date_str: dueDateStr,
@@ -503,40 +777,46 @@ function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
             is_read: 0,
             created_at: nowIso,
           });
-          mutated = true;
         }
       } else if (daysDiff === 0) {
         const key = `Hari H:${loan.id}`;
-        if (!db.notifications.some((n) => n.dedup_key === key)) {
-          insertNotificationIfUnique(db, {
+        if (!existingDedupKeys.has(key)) {
+          existingDedupKeys.add(key);
+          notifCreates.push({
             user_id: loan.user_id,
             loan_id: loan.id,
             type: 'Hari H',
             dedup_key: key,
             title: `Hari Terakhir Pengembalian (${loan.loan_code})`,
-            message: `Hari ini adalah batas akhir pengembalian buku "${bookTitles}" untuk ${borrower.full_name} paling lambat pukul ${dueTimeStr}.`,
+            message: `Hari ini adalah batas akhir pengembalian buku "${bookTitles}" untuk ${borrower.full_name} paling lambat pukul ${dueTimeStr}.`.slice(
+              0,
+              980
+            ),
             borrower_name: borrower.full_name,
             book_title: bookTitles,
             due_date_str: dueDateStr,
             due_time_str: dueTimeStr,
             remaining_info: `Hari ini (batas pukul ${dueTimeStr})`,
-            fine_info: 'Tidak ada denda jika dikembalikan sebelum 16.00 WIB',
+            fine_info: 'Tidak ada denda jika dikembalikan sebelum batas waktu',
             is_read: 0,
             created_at: nowIso,
           });
-          mutated = true;
         }
       }
     }
   }
 
-  for (const user of db.users) {
+  const usersToCheck = targetUserId
+    ? users.filter((u) => u.id === targetUserId)
+    : users;
+  for (const user of usersToCheck) {
     if (user.role !== 'mahasiswa' && user.role !== 'dosen') continue;
-    const activeCount = getActiveLoanItemCount(db, user.id);
+    const activeCount = getActiveLoanItemCountFromArrays(loans, loanItems, user.id);
     if (activeCount > settings.max_books_per_user) {
       const quotaKey = `QuotaExceeded:${user.id}:${activeCount}:${settings.max_books_per_user}`;
-      if (!db.notifications.some((n) => n.dedup_key === quotaKey)) {
-        insertNotificationIfUnique(db, {
+      if (!existingDedupKeys.has(quotaKey)) {
+        existingDedupKeys.add(quotaKey);
+        notifCreates.push({
           user_id: user.id,
           loan_id: null,
           type: 'Status',
@@ -552,129 +832,145 @@ function syncLoansAndNotificationsInternal(db: LocalDatabase): boolean {
           is_read: 0,
           created_at: nowIso,
         });
-        mutated = true;
       }
     }
   }
 
-  return mutated;
-}
-
-function requireActiveUser(db: LocalDatabase): StoredUser {
-  const uid = getSessionUserId();
-  if (uid === null) {
-    throw new Error('Silakan masuk terlebih dahulu untuk melanjutkan.');
+  if (
+    loanUpdates.length === 0 &&
+    itemUpdates.length === 0 &&
+    historyCreates.length === 0 &&
+    notifCreates.length === 0
+  ) {
+    return;
   }
-  const user = db.users.find((u) => u.id === uid && u.is_active === 1);
-  if (!user) {
-    setSessionUserId(null);
-    throw new Error('Sesi Anda telah berakhir. Silakan masuk kembali.');
-  }
-  return user;
-}
 
-function requireAdminUser(db: LocalDatabase): StoredUser {
-  const user = requireActiveUser(db);
-  if (user.role !== 'admin') {
-    throw new Error('Anda tidak memiliki hak akses untuk membuka halaman atau fitur ini.');
-  }
-  return user;
-}
+  const allocated =
+    historyCreates.length > 0 || notifCreates.length > 0
+      ? await allocateIds({
+          history: historyCreates.length,
+          notification: notifCreates.length,
+        })
+      : {};
 
-function hydrateLoansList(db: LocalDatabase, rawLoans: StoredLoan[]): LoanRecord[] {
-  return [...rawLoans]
-    .sort((a, b) => b.id - a.id)
-    .map((l) => {
-      const u = db.users.find((usr) => usr.id === l.user_id);
-      const items = db.loan_items.filter((li) => li.loan_id === l.id);
-      const history = db.loan_history
-        .filter((h) => h.loan_id === l.id)
-        .sort((a, b) => b.id - a.id)
-        .map((h) => ({
-          ...h,
-          actor_name:
-            h.actor_name || db.users.find((usr) => usr.id === h.actor_id)?.full_name || 'Sistem',
-        }));
-
-      const pendingRaw = db.borrower_changes
-        .filter((bc) => bc.loan_id === l.id && bc.status === 'Menunggu Konfirmasi')
-        .sort((a, b) => b.id - a.id)[0];
-
-      const pendingChange = pendingRaw
-        ? {
-            ...pendingRaw,
-            from_user_name: db.users.find((x) => x.id === pendingRaw.from_user_id)?.full_name,
-            to_user_name: db.users.find((x) => x.id === pendingRaw.to_user_id)?.full_name,
-            to_user_identifier: db.users.find((x) => x.id === pendingRaw.to_user_id)?.identifier,
-          }
-        : null;
-
-      return {
-        id: l.id,
-        loan_code: l.loan_code,
-        user_id: l.user_id,
-        borrower_name: u?.full_name || 'Pengguna',
-        borrower_identifier: u?.identifier || '-',
-        borrower_role: u?.role || 'mahasiswa',
-        borrower_faculty: u?.faculty || '-',
-        borrower_study_program: u?.study_program || '-',
-        borrower_email: u?.email || '-',
-        borrower_phone: u?.phone || '-',
-        status: l.status,
-        requested_at: l.requested_at,
-        approved_at: l.approved_at,
-        ready_at: l.ready_at,
-        borrowed_at: l.borrowed_at,
-        due_at: l.due_at,
-        returned_at: l.returned_at,
-        fine_amount: l.fine_amount,
-        fine_status: l.fine_status,
-        fine_paid_at: l.fine_paid_at,
-        notes: l.notes,
-        rejection_reason: l.rejection_reason,
-        updated_at: l.updated_at,
-        items,
-        history,
-        pending_change_request: pendingChange,
-      };
+  try {
+    const batch = writeBatch(db);
+    for (const lu of loanUpdates) {
+      batch.update(doc(db, 'loans', String(lu.id)), lu.data);
+    }
+    for (const iu of itemUpdates) {
+      batch.update(doc(db, 'loan_items', String(iu.id)), iu.data);
+    }
+    const hIds = allocated.history || [];
+    historyCreates.forEach((h, idx) => {
+      batch.set(doc(db, 'loan_history', String(hIds[idx])), {
+        id: hIds[idx],
+        loan_id: h.loan_id,
+        actor_id: h.actor_id ?? null,
+        actor_name: h.actor_name || 'Sistem',
+        action: h.action,
+        old_value: h.old_value ?? null,
+        new_value: h.new_value ?? null,
+        detail: h.detail.slice(0, 580),
+        created_at: h.created_at,
+      });
     });
+    const nIds = allocated.notification || [];
+    notifCreates.forEach((n, idx) => {
+      batch.set(doc(db, 'notifications', String(nIds[idx])), {
+        id: nIds[idx],
+        user_id: n.user_id,
+        loan_id: n.loan_id ?? null,
+        type: n.type,
+        dedup_key: n.dedup_key ?? null,
+        title: n.title.slice(0, 195),
+        message: n.message.slice(0, 980),
+        borrower_name: n.borrower_name.slice(0, 115),
+        book_title: n.book_title.slice(0, 580),
+        due_date_str: n.due_date_str.slice(0, 75),
+        due_time_str: n.due_time_str.slice(0, 38),
+        remaining_info: n.remaining_info.slice(0, 155),
+        fine_info: n.fine_info.slice(0, 155),
+        is_read: n.is_read,
+        created_at: n.created_at,
+      });
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'sync_loans_notifications');
+  }
+}
+
+// ============================================================================
+// SIMULATION OPEN MODE (PERSISTED IN FIRESTORE settings/library)
+// ============================================================================
+export function getSimulationOpenMode(): boolean {
+  return cachedSimulationOpen;
+}
+
+export async function setSimulationOpenMode(enabled: boolean): Promise<OperationalStatus> {
+  await ensureFirestoreSeeded();
+  const settings = await fetchSettings();
+  const updated = sanitizeSettingsForRules({
+    ...settings,
+    simulation_open_mode: enabled,
+    updated_at: new Date().toISOString(),
+  });
+  try {
+    await setDoc(doc(db, 'settings', 'library'), updated);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'settings/library');
+  }
+  cachedSimulationOpen = enabled;
+  return buildEffectiveOperationalStatus(updated.hours, enabled);
 }
 
 // ============================================================================
 // PUBLIC BOOTSTRAP & CATALOG
 // ============================================================================
-export function getPublicBootstrap() {
-  const db = loadDb();
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
-  const operationalStatus: OperationalStatus = getEffectiveOperationalStatus(db.settings.hours);
+export async function getPublicBootstrap() {
+  await ensureFirestoreSeeded();
 
-  const categories = db.categories.map((c) => ({
-    ...c,
-    book_count: db.books.filter((b) => b.category_id === c.id).length,
-  }));
+  const [settings, rawCategories, rawStudyPrograms, rawBooks] = await Promise.all([
+    fetchSettings(),
+    fetchAllCollection<CategoryItem>('categories'),
+    fetchAllCollection<StudyProgramItem>('study_programs'),
+    fetchAllCollection<BookItem>('books'),
+  ]);
 
-  const books = db.books
+  const operationalStatus = buildEffectiveOperationalStatus(
+    settings.hours,
+    Boolean(settings.simulation_open_mode)
+  );
+
+  const categories = [...rawCategories]
+    .sort((a, b) => a.id - b.id)
+    .map((c) => ({
+      ...c,
+      book_count: rawBooks.filter((b) => b.category_id === c.id).length,
+    }));
+
+  const books = [...rawBooks]
     .map((b) => ({
       ...b,
-      category_name: db.categories.find((c) => c.id === b.category_id)?.name || b.category_name,
+      category_name:
+        rawCategories.find((c) => c.id === b.category_id)?.name || b.category_name || '-',
     }))
     .sort((a, b) => b.publish_year - a.publish_year || b.id - a.id);
 
-  const copies = db.books.reduce((s, b) => s + b.total_stock, 0);
-  const available = db.books.reduce((s, b) => s + b.available_stock, 0);
+  const copies = rawBooks.reduce((s, b) => s + b.total_stock, 0);
+  const available = rawBooks.reduce((s, b) => s + b.available_stock, 0);
 
   return {
-    settings: db.settings,
+    settings,
     operationalStatus,
     categories,
-    studyPrograms: [...db.study_programs].sort(
+    studyPrograms: [...rawStudyPrograms].sort(
       (a, b) => a.faculty.localeCompare(b.faculty) || a.name.localeCompare(b.name)
     ),
     books,
     totals: {
-      titles: db.books.length,
+      titles: rawBooks.length,
       copies,
       available,
     },
@@ -682,185 +978,218 @@ export function getPublicBootstrap() {
 }
 
 // ============================================================================
-// AUTHENTICATION & PROFILE
+// AUTHENTICATION, RECOVERY PIN & PASSWORD RESET
 // ============================================================================
-export function getAdminStatus() {
-  const db = loadDb();
-  const adminClaimed = db.users.some((u) => u.role === 'admin');
-  return { adminClaimed, envPasscodeConfigured: false };
+export async function getAdminStatus(): Promise<{
+  adminClaimed: boolean;
+  envPasscodeConfigured: boolean;
+}> {
+  await ensureFirestoreSeeded();
+  try {
+    const q = query(collection(db, 'users'), where('role', '==', 'admin'));
+    const snap = await getDocs(q);
+    return { adminClaimed: !snap.empty, envPasscodeConfigured: false };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'users');
+  }
 }
 
-export function getCurrentSessionUser(): UserProfile | null {
-  const db = loadDb();
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
+export async function getCurrentSessionUser(): Promise<UserProfile | null> {
+  await ensureFirestoreSeeded();
   const uid = getSessionUserId();
   if (uid === null) return null;
-  const user = db.users.find((u) => u.id === uid && u.is_active === 1);
-  if (!user) {
+
+  const user = await fetchUserById(uid);
+  if (!user || user.is_active !== 1) {
     setSessionUserId(null);
     return null;
   }
-  return {
-    ...stripPassword(user),
-    active_loans_count: getActiveLoanItemCount(db, user.id),
-  };
+
+  if (user.role === 'mahasiswa' || user.role === 'dosen') {
+    await syncLoansAndNotificationsFirestore(user.id);
+    const [loans, loanItems] = await Promise.all([
+      getDocs(query(collection(db, 'loans'), where('user_id', '==', user.id))).then((s) =>
+        s.docs.map((d) => d.data() as StoredLoan)
+      ),
+      fetchAllCollection<StoredLoanItem>('loan_items'),
+    ]);
+    return {
+      ...stripSecrets(user),
+      active_loans_count: getActiveLoanItemCountFromArrays(loans, loanItems, user.id),
+    };
+  }
+
+  return stripSecrets(user);
 }
 
-export function claimAdmin(input: {
+export async function claimAdmin(input: {
   full_name: string;
   identifier: string;
-  email: string;
-  phone: string;
+  recovery_pin: string;
   password: string;
   confirm_password: string;
-}): UserProfile {
-  const db = loadDb();
-  if (db.users.some((u) => u.role === 'admin')) {
+}): Promise<UserProfile> {
+  await ensureFirestoreSeeded();
+
+  const existingAdmins = await getDocs(
+    query(collection(db, 'users'), where('role', '==', 'admin'))
+  );
+  if (!existingAdmins.empty) {
     throw new Error('Akun pustakawan utama sudah diaktivasi sebelumnya.');
   }
-  if (
-    !input.full_name?.trim() ||
-    !input.identifier?.trim() ||
-    !input.email?.trim() ||
-    !input.phone?.trim() ||
-    !input.password ||
-    input.password !== input.confirm_password
-  ) {
-    throw new Error('Lengkapi seluruh data pustakawan dan pastikan konfirmasi password cocok.');
+
+  const cleanName = input.full_name?.trim() || '';
+  const cleanId = input.identifier?.trim() || '';
+  const cleanPin = (input.recovery_pin || '').trim();
+
+  if (!cleanName || !cleanId || !input.password || input.password !== input.confirm_password) {
+    throw new Error(
+      'Lengkapi seluruh data pustakawan dan pastikan konfirmasi kata sandi cocok.'
+    );
+  }
+  if (!isValidRecoveryPin(cleanPin)) {
+    throw new Error('Kode PIN Pemulihan wajib terdiri dari tepat 6 digit angka.');
   }
   if (input.password.length < 8) {
-    throw new Error('Password admin minimal 8 karakter.');
+    throw new Error('Kata sandi admin minimal 8 karakter.');
   }
 
-  const cleanEmail = input.email.trim().toLowerCase();
-  const cleanId = input.identifier.trim();
-  if (db.users.some((u) => u.email.toLowerCase() === cleanEmail || u.identifier === cleanId)) {
-    throw new Error('Email atau NIP sudah terdaftar.');
+  const users = await fetchAllCollection<StoredUser>('users');
+  if (users.some((u) => u.identifier.toLowerCase() === cleanId.toLowerCase())) {
+    throw new Error('NIP / NIM tersebut sudah terdaftar.');
   }
 
+  const allocated = await allocateIds({ user: 1 });
+  const newId = allocated.user![0];
   const now = new Date().toISOString();
+
   const newUser: StoredUser = {
-    id: db.nextIds.user++,
+    id: newId,
     role: 'admin',
-    full_name: input.full_name.trim(),
+    full_name: cleanName,
     identifier: cleanId,
     faculty: 'Unit Perpustakaan Pusat',
     study_program: 'Pustakawan Utama',
-    email: cleanEmail,
-    phone: input.phone.trim(),
-    password_hash: hashPasswordClient(input.password),
+    email: '',
+    phone: '',
+    password_hash: hashSecretClient(input.password),
+    recovery_pin_hash: hashSecretClient(cleanPin),
     is_active: 1,
     created_at: now,
   };
 
-  db.users.push(newUser);
-  saveDb(db);
-  setSessionUserId(newUser.id);
-  return stripPassword(newUser);
+  try {
+    await setDoc(doc(db, 'users', String(newId)), newUser);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${newId}`);
+  }
+
+  setSessionUserId(newId);
+  return stripSecrets(newUser);
 }
 
-export function registerMember(input: {
+export async function registerMember(input: {
   role: 'mahasiswa' | 'dosen' | string;
   full_name: string;
   identifier: string;
   faculty: string;
   study_program: string;
+  recovery_pin: string;
   email?: string;
   phone?: string;
   password: string;
   confirm_password: string;
-}): UserProfile {
+}): Promise<UserProfile> {
+  await ensureFirestoreSeeded();
+
   if (input.role !== 'mahasiswa' && input.role !== 'dosen') {
     throw new Error('Pendaftaran umum hanya diperbolehkan untuk Mahasiswa dan Dosen.');
   }
-  if (
-    !input.full_name?.trim() ||
-    !input.identifier?.trim() ||
-    !input.faculty?.trim() ||
-    !input.study_program?.trim() ||
-    !input.password ||
-    !input.confirm_password
-  ) {
+
+  const cleanName = input.full_name?.trim() || '';
+  const cleanId = input.identifier?.trim() || '';
+  const cleanFaculty = input.faculty?.trim() || '';
+  const cleanProdi = input.study_program?.trim() || '';
+  const cleanPin = (input.recovery_pin || '').trim();
+
+  if (!cleanName || !cleanId || !cleanFaculty || !cleanProdi || !input.password || !input.confirm_password) {
     throw new Error('Seluruh kolom formulir pendaftaran wajib diisi.');
   }
+  if (!isValidRecoveryPin(cleanPin)) {
+    throw new Error('Kode PIN Pemulihan wajib terdiri dari tepat 6 digit angka.');
+  }
   if (input.password.length < 6) {
-    throw new Error('Password minimal 6 karakter.');
+    throw new Error('Kata sandi minimal 6 karakter.');
   }
   if (input.password !== input.confirm_password) {
-    throw new Error('Password dan konfirmasi password tidak cocok.');
+    throw new Error('Kata sandi dan konfirmasi kata sandi tidak cocok.');
   }
 
   const cleanEmail = input.email ? input.email.trim().toLowerCase() : '';
   const cleanPhone = input.phone ? input.phone.trim() : '';
-  const cleanId = input.identifier.trim();
-  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-    throw new Error('Format email aktif tidak valid.');
-  }
 
-  const db = loadDb();
-  const conflict = db.users.find(
-    (u) =>
-      u.identifier.toLowerCase() === cleanId.toLowerCase() ||
-      (cleanEmail !== '' && u.email !== '' && u.email.toLowerCase() === cleanEmail)
-  );
+  const users = await fetchAllCollection<StoredUser>('users');
+  const conflict = users.find((u) => u.identifier.toLowerCase() === cleanId.toLowerCase());
   if (conflict) {
     throw new Error(
-      cleanEmail !== '' && conflict.email.toLowerCase() === cleanEmail
-        ? 'Email tersebut sudah terdaftar di sistem.'
-        : `${input.role === 'mahasiswa' ? 'NIM' : 'NIP/NIDN'} tersebut sudah terdaftar di sistem.`
+      `${input.role === 'mahasiswa' ? 'NIM' : 'NIP/NIDN'} tersebut sudah terdaftar di sistem.`
     );
   }
 
+  const allocated = await allocateIds({ user: 1 });
+  const newId = allocated.user![0];
   const now = new Date().toISOString();
+
   const newUser: StoredUser = {
-    id: db.nextIds.user++,
+    id: newId,
     role: input.role,
-    full_name: input.full_name.trim(),
+    full_name: cleanName,
     identifier: cleanId,
-    faculty: input.faculty.trim(),
-    study_program: input.study_program.trim(),
+    faculty: cleanFaculty,
+    study_program: cleanProdi,
     email: cleanEmail,
     phone: cleanPhone,
-    password_hash: hashPasswordClient(input.password),
+    password_hash: hashSecretClient(input.password),
+    recovery_pin_hash: hashSecretClient(cleanPin),
     is_active: 1,
     created_at: now,
   };
 
-  db.users.push(newUser);
-  saveDb(db);
-  setSessionUserId(newUser.id);
-  return stripPassword(newUser);
+  try {
+    await setDoc(doc(db, 'users', String(newId)), newUser);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${newId}`);
+  }
+
+  setSessionUserId(newId);
+  return stripSecrets(newUser);
 }
 
-export function loginUser(input: {
+export async function loginUser(input: {
   account: string;
   password: string;
   expected_portal: 'member' | 'admin';
-}): UserProfile {
+}): Promise<UserProfile> {
+  await ensureFirestoreSeeded();
+
   const cleanAccount = (input.account || '').trim();
   if (!cleanAccount || !input.password) {
     throw new Error(
       input.expected_portal === 'admin'
-        ? 'Masukkan email / NIP admin dan password Anda.'
-        : 'Masukkan NIM / NIP / NIDN dan password Anda.'
+        ? 'Masukkan NIP / NIM admin dan kata sandi Anda.'
+        : 'Masukkan NIM / NIP / NIDN dan kata sandi Anda.'
     );
   }
 
-  const db = loadDb();
-  const cleanAccountLower = cleanAccount.toLowerCase();
-  const user = db.users.find(
-    (u) =>
-      u.identifier.toLowerCase() === cleanAccountLower ||
-      (u.email !== '' && u.email.toLowerCase() === cleanAccountLower)
-  );
+  const users = await fetchAllCollection<StoredUser>('users');
+  const cleanLower = cleanAccount.toLowerCase();
+  const user = users.find((u) => u.identifier.toLowerCase() === cleanLower);
 
-  if (!user || !verifyPasswordClient(input.password, user.password_hash)) {
+  if (!user || !verifySecretClient(input.password, user.password_hash)) {
     throw new Error(
       input.expected_portal === 'admin'
-        ? 'Email / NIP admin atau password salah.'
-        : 'NIM / NIP / NIDN atau password salah.'
+        ? 'NIP / NIM admin atau kata sandi salah.'
+        : 'NIM / NIP / NIDN atau kata sandi salah.'
     );
   }
   if (user.is_active !== 1) {
@@ -873,100 +1202,211 @@ export function loginUser(input: {
     throw new Error('Akun Admin silakan masuk melalui tab Admin / Pustakawan.');
   }
 
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
+  if (user.role === 'mahasiswa' || user.role === 'dosen') {
+    await syncLoansAndNotificationsFirestore(user.id);
   }
 
   setSessionUserId(user.id);
-  return {
-    ...stripPassword(user),
-    active_loans_count: getActiveLoanItemCount(db, user.id),
-  };
+
+  if (user.role === 'mahasiswa' || user.role === 'dosen') {
+    const [loans, loanItems] = await Promise.all([
+      getDocs(query(collection(db, 'loans'), where('user_id', '==', user.id))).then((s) =>
+        s.docs.map((d) => d.data() as StoredLoan)
+      ),
+      fetchAllCollection<StoredLoanItem>('loan_items'),
+    ]);
+    return {
+      ...stripSecrets(user),
+      active_loans_count: getActiveLoanItemCountFromArrays(loans, loanItems, user.id),
+    };
+  }
+
+  return stripSecrets(user);
 }
 
-export function logoutUser(): void {
+export async function resetPasswordWithPin(input: {
+  identifier: string;
+  recovery_pin: string;
+  new_password: string;
+  confirm_password: string;
+  expected_portal: 'member' | 'admin';
+}): Promise<void> {
+  await ensureFirestoreSeeded();
+
+  const cleanId = (input.identifier || '').trim();
+  const cleanPin = (input.recovery_pin || '').trim();
+
+  if (!cleanId || !cleanPin || !input.new_password || !input.confirm_password) {
+    throw new Error('Lengkapi NIP / NIM, Kode PIN Pemulihan, dan kata sandi baru.');
+  }
+  if (!isValidRecoveryPin(cleanPin)) {
+    throw new Error('Kode PIN Pemulihan harus terdiri dari tepat 6 digit angka.');
+  }
+  const minLen = input.expected_portal === 'admin' ? 8 : 6;
+  if (input.new_password.length < minLen) {
+    throw new Error(`Kata sandi baru minimal ${minLen} karakter.`);
+  }
+  if (input.new_password !== input.confirm_password) {
+    throw new Error('Kata sandi baru dan konfirmasi kata sandi tidak cocok.');
+  }
+
+  const users = await fetchAllCollection<StoredUser>('users');
+  const user = users.find((u) => u.identifier.toLowerCase() === cleanId.toLowerCase());
+
+  if (!user) {
+    throw new Error('Akun dengan NIP / NIM tersebut tidak ditemukan.');
+  }
+  if (input.expected_portal === 'admin' && user.role !== 'admin') {
+    throw new Error('NIP / NIM tersebut bukan akun Admin / Pustakawan.');
+  }
+  if (input.expected_portal === 'member' && user.role === 'admin') {
+    throw new Error('Gunakan tab Admin / Pustakawan untuk mengatur ulang kata sandi admin.');
+  }
+  if (user.is_active !== 1) {
+    throw new Error('Akun Anda sedang dinonaktifkan oleh pengelola.');
+  }
+  if (!user.recovery_pin_hash || !verifySecretClient(cleanPin, user.recovery_pin_hash)) {
+    throw new Error('Kode PIN Pemulihan tidak cocok. Pastikan Anda memasukkan 6 digit yang benar.');
+  }
+
+  try {
+    await updateDoc(doc(db, 'users', String(user.id)), {
+      password_hash: hashSecretClient(input.new_password),
+      updated_at: new Date().toISOString(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${user.id}`);
+  }
+}
+
+export async function logoutUser(): Promise<void> {
   setSessionUserId(null);
 }
 
-export function updateProfile(input: {
+export async function updateProfile(input: {
   full_name: string;
   phone?: string;
   faculty: string;
   study_program: string;
-}): UserProfile {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  if (
-    !input.full_name?.trim() ||
-    !input.faculty?.trim() ||
-    !input.study_program?.trim()
-  ) {
+}): Promise<UserProfile> {
+  const user = await requireActiveUser();
+  if (!input.full_name?.trim() || !input.faculty?.trim() || !input.study_program?.trim()) {
     throw new Error('Nama lengkap, fakultas, dan program studi wajib diisi.');
   }
-  user.full_name = input.full_name.trim();
+
+  const updates: Record<string, unknown> = {
+    full_name: input.full_name.trim(),
+    faculty: input.faculty.trim(),
+    study_program: input.study_program.trim(),
+    updated_at: new Date().toISOString(),
+  };
   if (input.phone !== undefined) {
-    user.phone = input.phone.trim();
+    updates.phone = input.phone.trim();
   }
-  user.faculty = input.faculty.trim();
-  user.study_program = input.study_program.trim();
-  saveDb(db);
-  return stripPassword(user);
+
+  try {
+    await updateDoc(doc(db, 'users', String(user.id)), updates);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${user.id}`);
+  }
+
+  return stripSecrets({
+    ...user,
+    full_name: updates.full_name as string,
+    faculty: updates.faculty as string,
+    study_program: updates.study_program as string,
+    phone: input.phone !== undefined ? input.phone.trim() : user.phone,
+  });
 }
 
 // ============================================================================
 // MEMBER LOANS, NOTIFICATIONS & BORROWER REPLACEMENT
 // ============================================================================
-export function getMyLoans(): LoanRecord[] {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
-  const myLoans = db.loans.filter((l) => l.user_id === user.id);
-  return hydrateLoansList(db, myLoans);
+export async function getMyLoans(): Promise<LoanRecord[]> {
+  const user = await requireActiveUser();
+  await syncLoansAndNotificationsFirestore(user.id);
+
+  const [myLoans, users, loanItems, historyLogs, borrowerChanges] = await Promise.all([
+    getDocs(query(collection(db, 'loans'), where('user_id', '==', user.id))).then((s) =>
+      s.docs.map((d) => d.data() as StoredLoan)
+    ),
+    fetchAllCollection<StoredUser>('users'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+    fetchAllCollection<LoanHistoryLog>('loan_history'),
+    fetchAllCollection<StoredBorrowerChange>('borrower_changes'),
+  ]);
+
+  return hydrateLoansList(myLoans, users, loanItems, historyLogs, borrowerChanges);
 }
 
-export function getMyNotifications(): NotificationItem[] {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
-  return db.notifications
-    .filter((n) => n.user_id === user.id)
-    .sort((a, b) => b.id - a.id)
-    .slice(0, 100);
-}
+export async function getMyNotifications(): Promise<NotificationItem[]> {
+  const user = await requireActiveUser();
+  await syncLoansAndNotificationsFirestore(user.id);
 
-export function markNotificationRead(id: number): void {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  const n = db.notifications.find((item) => item.id === id && item.user_id === user.id);
-  if (n) {
-    n.is_read = 1;
-    saveDb(db);
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'notifications'), where('user_id', '==', user.id))
+    );
+    return snap.docs
+      .map((d) => d.data() as StoredNotification)
+      .sort((a, b) => b.id - a.id)
+      .slice(0, 100);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'notifications');
   }
 }
 
-export function markAllNotificationsRead(): void {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  for (const n of db.notifications) {
-    if (n.user_id === user.id) n.is_read = 1;
+export async function markNotificationRead(id: number): Promise<void> {
+  const user = await requireActiveUser();
+  const ref = doc(db, 'notifications', String(id));
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists() && snap.data()?.user_id === user.id) {
+      await updateDoc(ref, { is_read: 1 });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `notifications/${id}`);
   }
-  saveDb(db);
 }
 
-export function getMyBorrowerChanges() {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  return db.borrower_changes
-    .filter((bc) => bc.to_user_id === user.id)
+export async function markAllNotificationsRead(): Promise<void> {
+  const user = await requireActiveUser();
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'notifications'),
+        where('user_id', '==', user.id),
+        where('is_read', '==', 0)
+      )
+    );
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => {
+      batch.update(d.ref, { is_read: 1 });
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'notifications');
+  }
+}
+
+export async function getMyBorrowerChanges() {
+  const user = await requireActiveUser();
+  const [changes, loans, users, loanItems] = await Promise.all([
+    getDocs(query(collection(db, 'borrower_changes'), where('to_user_id', '==', user.id))).then(
+      (s) => s.docs.map((d) => d.data() as StoredBorrowerChange)
+    ),
+    fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<StoredUser>('users'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+  ]);
+
+  return changes
     .sort((a, b) => b.id - a.id)
     .map((bc) => {
-      const loan = db.loans.find((l) => l.id === bc.loan_id);
-      const fromUser = db.users.find((u) => u.id === bc.from_user_id);
-      const titles = db.loan_items
+      const loan = loans.find((l) => l.id === bc.loan_id);
+      const fromUser = users.find((u) => u.id === bc.from_user_id);
+      const titles = loanItems
         .filter((li) => li.loan_id === bc.loan_id)
         .map((li) => li.title)
         .join('; ');
@@ -985,16 +1425,17 @@ export function getMyBorrowerChanges() {
     });
 }
 
-export function createLoan(input: { bookIds: number[]; notes?: string }): LoanRecord {
-  const db = loadDb();
-  const user = requireActiveUser(db);
+export async function createLoan(input: { bookIds: number[]; notes?: string }): Promise<LoanRecord> {
+  const user = await requireActiveUser();
   if (user.role !== 'mahasiswa' && user.role !== 'dosen') {
     throw new Error('Hanya Mahasiswa dan Dosen yang dapat mengajukan peminjaman buku.');
   }
 
-  syncLoansAndNotificationsInternal(db);
-
-  const opStatus = getEffectiveOperationalStatus(db.settings.hours);
+  const settings = await fetchSettings();
+  const opStatus = buildEffectiveOperationalStatus(
+    settings.hours,
+    Boolean(settings.simulation_open_mode)
+  );
   if (!opStatus.isOpenNow) {
     throw new Error(opStatus.reason);
   }
@@ -1005,28 +1446,34 @@ export function createLoan(input: { bookIds: number[]; notes?: string }): LoanRe
   if (uniqueBookIds.length === 0) {
     throw new Error('Pilih minimal 1 buku untuk diajukan peminjaman.');
   }
-  if (uniqueBookIds.length > db.settings.max_books_per_user) {
-    throw new Error(`Maksimal pengajuan adalah ${db.settings.max_books_per_user} buku.`);
+  if (uniqueBookIds.length > settings.max_books_per_user) {
+    throw new Error(`Maksimal pengajuan adalah ${settings.max_books_per_user} buku.`);
   }
 
-  const activeCount = getActiveLoanItemCount(db, user.id);
-  if (activeCount + uniqueBookIds.length > db.settings.max_books_per_user) {
+  const [allLoans, allLoanItems, allBooks] = await Promise.all([
+    fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+    fetchAllCollection<BookItem>('books'),
+  ]);
+
+  const activeCount = getActiveLoanItemCountFromArrays(allLoans, allLoanItems, user.id);
+  if (activeCount + uniqueBookIds.length > settings.max_books_per_user) {
     throw new Error(
-      `Batas maksimal peminjaman terlampaui (${db.settings.max_books_per_user} buku). Anda saat ini memiliki ${activeCount} buku dalam status aktif/menunggu.`
+      `Batas maksimal peminjaman terlampaui (${settings.max_books_per_user} buku). Anda saat ini memiliki ${activeCount} buku dalam status aktif/menunggu.`
     );
   }
 
   const activeSet = new Set(['Menunggu', 'Disetujui', 'Siap Diambil', 'Sedang Dipinjam', 'Terlambat']);
   const userActiveLoanIds = new Set(
-    db.loans.filter((l) => l.user_id === user.id && activeSet.has(l.status)).map((l) => l.id)
+    allLoans.filter((l) => l.user_id === user.id && activeSet.has(l.status)).map((l) => l.id)
   );
   const activeBookIds = new Set(
-    db.loan_items.filter((li) => userActiveLoanIds.has(li.loan_id)).map((li) => li.book_id)
+    allLoanItems.filter((li) => userActiveLoanIds.has(li.loan_id)).map((li) => li.book_id)
   );
 
   const selectedBooks: BookItem[] = [];
   for (const bookId of uniqueBookIds) {
-    const book = db.books.find((b) => b.id === bookId);
+    const book = allBooks.find((b) => b.id === bookId);
     if (!book) throw new Error('Buku yang dipilih tidak ditemukan.');
     if (book.available_stock <= 0) throw new Error(`Stok buku "${book.title}" sedang habis.`);
     if (activeBookIds.has(book.id)) {
@@ -1040,10 +1487,21 @@ export function createLoan(input: { bookIds: number[]; notes?: string }): LoanRe
   const parts = getJakartaParts(now);
   const dateCompact = parts.isoDate.replace(/-/g, '');
   const seq =
-    db.loans.filter((l) => l.loan_code.startsWith(`PJM-${dateCompact}-`)).length + 1;
+    allLoans.filter((l) => l.loan_code.startsWith(`PJM-${dateCompact}-`)).length + 1;
   const loanCode = `PJM-${dateCompact}-${String(seq).padStart(4, '0')}`;
 
-  const loanId = db.nextIds.loan++;
+  const allocated = await allocateIds({
+    loan: 1,
+    loan_item: selectedBooks.length,
+    history: 1,
+    notification: 1,
+  });
+
+  const loanId = allocated.loan![0];
+  const itemIds = allocated.loan_item!;
+  const historyId = allocated.history![0];
+  const notifId = allocated.notification![0];
+
   const newLoan: StoredLoan = {
     id: loanId,
     loan_code: loanCode,
@@ -1063,47 +1521,48 @@ export function createLoan(input: { bookIds: number[]; notes?: string }): LoanRe
     processed_by: null,
     updated_at: nowIso,
   };
-  db.loans.push(newLoan);
 
-  for (const b of selectedBooks) {
-    db.loan_items.push({
-      id: db.nextIds.loan_item++,
-      loan_id: loanId,
-      book_id: b.id,
-      book_code: b.book_code,
-      isbn: b.isbn,
-      title: b.title,
-      author: b.author,
-      shelf_location: b.shelf_location,
-      cover_image: b.cover_image,
-      quantity: 1,
-      stock_deducted: 0,
-      status: 'Menunggu',
-      returned_at: null,
-      fine_amount: 0,
-    });
-  }
+  const createdItems: StoredLoanItem[] = selectedBooks.map((b, idx) => ({
+    id: itemIds[idx],
+    loan_id: loanId,
+    book_id: b.id,
+    book_code: b.book_code,
+    isbn: b.isbn,
+    title: b.title,
+    author: b.author,
+    shelf_location: b.shelf_location,
+    cover_image: b.cover_image || 'svg:auto',
+    quantity: 1,
+    stock_deducted: 0,
+    status: 'Menunggu',
+    returned_at: null,
+    fine_amount: 0,
+  }));
 
-  const titlesJoined = selectedBooks.map((b) => b.title).join('; ');
-  db.loan_history.push({
-    id: db.nextIds.history++,
+  const titlesJoined = selectedBooks.map((b) => b.title).join('; ').slice(0, 580);
+  const historyDoc: LoanHistoryLog = {
+    id: historyId,
     loan_id: loanId,
     actor_id: user.id,
     actor_name: user.full_name,
     action: 'Pengajuan Peminjaman',
     old_value: null,
     new_value: 'Menunggu',
-    detail: `Pengajuan peminjaman ${selectedBooks.length} buku: ${titlesJoined}`,
+    detail: `Pengajuan peminjaman ${selectedBooks.length} buku: ${titlesJoined}`.slice(0, 580),
     created_at: nowIso,
-  });
+  };
 
-  insertNotificationIfUnique(db, {
+  const notifDoc: StoredNotification = {
+    id: notifId,
     user_id: user.id,
     loan_id: loanId,
     type: 'Status',
     dedup_key: `Status:Menunggu:${loanId}`,
     title: `Pengajuan Diterima (${loanCode})`,
-    message: `Pengajuan peminjaman buku "${titlesJoined}" telah dicatat dan sedang menunggu pemeriksaan pustakawan.`,
+    message: `Pengajuan peminjaman buku "${titlesJoined}" telah dicatat dan sedang menunggu pemeriksaan pustakawan.`.slice(
+      0,
+      980
+    ),
     borrower_name: user.full_name,
     book_title: titlesJoined,
     due_date_str: '-',
@@ -1112,174 +1571,244 @@ export function createLoan(input: { bookIds: number[]; notes?: string }): LoanRe
     fine_info: 'Rp0',
     is_read: 0,
     created_at: nowIso,
-  });
+  };
 
-  saveDb(db);
-  return hydrateLoansList(db, [newLoan])[0];
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'loans', String(loanId)), newLoan);
+    createdItems.forEach((it) => batch.set(doc(db, 'loan_items', String(it.id)), it));
+    batch.set(doc(db, 'loan_history', String(historyId)), historyDoc);
+    batch.set(doc(db, 'notifications', String(notifId)), notifDoc);
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `loans/${loanId}`);
+  }
+
+  return hydrateLoansList([newLoan], [user], createdItems, [historyDoc], [])[0];
 }
 
-export function cancelLoan(loanId: number): void {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  const loan = db.loans.find((l) => l.id === loanId && l.user_id === user.id);
-  if (!loan) throw new Error('Transaksi tidak ditemukan.');
+export async function cancelLoan(loanId: number): Promise<void> {
+  const user = await requireActiveUser();
+  const loanRef = doc(db, 'loans', String(loanId));
+  const loanSnap = await getDoc(loanRef);
+  if (!loanSnap.exists()) throw new Error('Transaksi tidak ditemukan.');
+  const loan = loanSnap.data() as StoredLoan;
+  if (loan.user_id !== user.id) throw new Error('Transaksi tidak ditemukan.');
   if (loan.status !== 'Menunggu') {
     throw new Error('Hanya pengajuan dengan status Menunggu yang dapat dibatalkan.');
   }
 
+  const [itemSnap, changeSnap] = await Promise.all([
+    getDocs(query(collection(db, 'loan_items'), where('loan_id', '==', loanId))),
+    getDocs(
+      query(
+        collection(db, 'borrower_changes'),
+        where('loan_id', '==', loanId),
+        where('status', '==', 'Menunggu Konfirmasi')
+      )
+    ),
+  ]);
+
+  const allocated = await allocateIds({ history: 1 });
+  const historyId = allocated.history![0];
   const nowIso = new Date().toISOString();
-  loan.status = 'Dibatalkan';
-  loan.updated_at = nowIso;
 
-  for (const li of db.loan_items) {
-    if (li.loan_id === loan.id) li.status = 'Dibatalkan';
+  try {
+    const batch = writeBatch(db);
+    batch.update(loanRef, { status: 'Dibatalkan', updated_at: nowIso });
+    itemSnap.docs.forEach((d) => batch.update(d.ref, { status: 'Dibatalkan' }));
+    changeSnap.docs.forEach((d) =>
+      batch.update(d.ref, { status: 'Dibatalkan', resolved_at: nowIso })
+    );
+    batch.set(doc(db, 'loan_history', String(historyId)), {
+      id: historyId,
+      loan_id: loanId,
+      actor_id: user.id,
+      actor_name: user.full_name,
+      action: 'Pembatalan Pemohon',
+      old_value: 'Menunggu',
+      new_value: 'Dibatalkan',
+      detail: 'Pengajuan dibatalkan oleh peminjam sebelum disetujui.',
+      created_at: nowIso,
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
   }
-  for (const bc of db.borrower_changes) {
-    if (bc.loan_id === loan.id && bc.status === 'Menunggu Konfirmasi') {
-      bc.status = 'Dibatalkan';
-      bc.resolved_at = nowIso;
-    }
-  }
-  db.loan_history.push({
-    id: db.nextIds.history++,
-    loan_id: loan.id,
-    actor_id: user.id,
-    actor_name: user.full_name,
-    action: 'Pembatalan Pemohon',
-    old_value: 'Menunggu',
-    new_value: 'Dibatalkan',
-    detail: 'Pengajuan dibatalkan oleh peminjam sebelum disetujui.',
-    created_at: nowIso,
-  });
-
-  saveDb(db);
 }
 
-export function respondBorrowerChange(reqId: number, accept: boolean): void {
-  const db = loadDb();
-  const user = requireActiveUser(db);
-  const changeReq = db.borrower_changes.find((bc) => bc.id === reqId && bc.to_user_id === user.id);
-  if (!changeReq) throw new Error('Permintaan pengalihan tidak ditemukan.');
+export async function respondBorrowerChange(reqId: number, accept: boolean): Promise<void> {
+  const user = await requireActiveUser();
+  const reqRef = doc(db, 'borrower_changes', String(reqId));
+  const reqSnap = await getDoc(reqRef);
+  if (!reqSnap.exists()) throw new Error('Permintaan pengalihan tidak ditemukan.');
+  const changeReq = reqSnap.data() as StoredBorrowerChange;
+  if (changeReq.to_user_id !== user.id) {
+    throw new Error('Permintaan pengalihan tidak ditemukan.');
+  }
   if (changeReq.status !== 'Menunggu Konfirmasi') {
     throw new Error('Permintaan pengalihan sudah diproses sebelumnya.');
   }
 
-  const loan = db.loans.find((l) => l.id === changeReq.loan_id);
-  if (!loan || loan.status !== 'Menunggu') {
+  const loanRef = doc(db, 'loans', String(changeReq.loan_id));
+  const loanSnap = await getDoc(loanRef);
+  if (!loanSnap.exists()) {
+    throw new Error('Transaksi peminjaman tidak ditemukan.');
+  }
+  const loan = loanSnap.data() as StoredLoan;
+  if (loan.status !== 'Menunggu') {
     throw new Error(
       'Perubahan peminjam tidak dapat dilakukan karena status pengajuan bukan lagi Menunggu.'
     );
   }
 
-  const fromUser = db.users.find((u) => u.id === changeReq.from_user_id);
-  const items = db.loan_items.filter((li) => li.loan_id === loan.id);
-  const bookTitles = items.map((i) => i.title).join('; ');
+  const [fromUser, itemsSnap, allLoans, allLoanItems, settings] = await Promise.all([
+    fetchUserById(changeReq.from_user_id),
+    getDocs(query(collection(db, 'loan_items'), where('loan_id', '==', loan.id))),
+    fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+    fetchSettings(),
+  ]);
+
+  const items = itemsSnap.docs.map((d) => d.data() as StoredLoanItem);
+  const bookTitles = items.map((i) => i.title).join('; ').slice(0, 580);
   const nowIso = new Date().toISOString();
 
   if (!accept) {
-    changeReq.status = 'Ditolak';
-    changeReq.resolved_at = nowIso;
-    db.loan_history.push({
-      id: db.nextIds.history++,
-      loan_id: loan.id,
-      actor_id: user.id,
-      actor_name: user.full_name,
-      action: 'Penolakan Pengalihan Peminjam',
-      old_value: fromUser?.full_name || '-',
-      new_value: fromUser?.full_name || '-',
-      detail: `${user.full_name} menolak pengalihan peminjam.`,
-      created_at: nowIso,
-    });
-    saveDb(db);
+    const allocated = await allocateIds({ history: 1 });
+    const historyId = allocated.history![0];
+    try {
+      const batch = writeBatch(db);
+      batch.update(reqRef, { status: 'Ditolak', resolved_at: nowIso });
+      batch.set(doc(db, 'loan_history', String(historyId)), {
+        id: historyId,
+        loan_id: loan.id,
+        actor_id: user.id,
+        actor_name: user.full_name,
+        action: 'Penolakan Pengalihan Peminjam',
+        old_value: fromUser?.full_name || '-',
+        new_value: fromUser?.full_name || '-',
+        detail: `${user.full_name} menolak pengalihan peminjam.`,
+        created_at: nowIso,
+      });
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `borrower_changes/${reqId}`);
+    }
     return;
   }
 
-  const targetActive = getActiveLoanItemCount(db, user.id);
-  if (targetActive + items.length > db.settings.max_books_per_user) {
+  const targetActive = getActiveLoanItemCountFromArrays(allLoans, allLoanItems, user.id);
+  if (targetActive + items.length > settings.max_books_per_user) {
     throw new Error(
-      `Kuota peminjaman Anda tidak mencukupi (aktif ${targetActive} dari maksimal ${db.settings.max_books_per_user} buku).`
+      `Kuota peminjaman Anda tidak mencukupi (aktif ${targetActive} dari maksimal ${settings.max_books_per_user} buku).`
     );
   }
 
-  changeReq.status = 'Dikonfirmasi';
-  changeReq.resolved_at = nowIso;
-  loan.user_id = user.id;
-  loan.updated_at = nowIso;
+  const notifCount = fromUser ? 2 : 1;
+  const allocated = await allocateIds({ history: 1, notification: notifCount });
+  const historyId = allocated.history![0];
+  const nIds = allocated.notification!;
 
-  db.loan_history.push({
-    id: db.nextIds.history++,
-    loan_id: loan.id,
-    actor_id: user.id,
-    actor_name: user.full_name,
-    action: 'Konfirmasi Pengalihan Peminjam',
-    old_value: fromUser?.full_name || '-',
-    new_value: user.full_name,
-    detail: `Peminjam dialihkan dari ${fromUser?.full_name || '-'} ke ${user.full_name} setelah konfirmasi pengguna pengganti. Alasan: ${changeReq.reason}`,
-    created_at: nowIso,
-  });
+  try {
+    const batch = writeBatch(db);
+    batch.update(reqRef, { status: 'Dikonfirmasi', resolved_at: nowIso });
+    batch.update(loanRef, { user_id: user.id, updated_at: nowIso });
+    batch.set(doc(db, 'loan_history', String(historyId)), {
+      id: historyId,
+      loan_id: loan.id,
+      actor_id: user.id,
+      actor_name: user.full_name,
+      action: 'Konfirmasi Pengalihan Peminjam',
+      old_value: fromUser?.full_name || '-',
+      new_value: user.full_name,
+      detail: `Peminjam dialihkan dari ${fromUser?.full_name || '-'} ke ${user.full_name} setelah konfirmasi pengguna pengganti. Alasan: ${changeReq.reason}`.slice(
+        0,
+        580
+      ),
+      created_at: nowIso,
+    });
 
-  if (fromUser) {
-    insertNotificationIfUnique(db, {
-      user_id: fromUser.id,
+    let idx = 0;
+    if (fromUser) {
+      batch.set(doc(db, 'notifications', String(nIds[idx])), {
+        id: nIds[idx],
+        user_id: fromUser.id,
+        loan_id: loan.id,
+        type: 'Ganti Peminjam',
+        dedup_key: null,
+        title: `Pengalihan Peminjam Selesai (${loan.loan_code})`,
+        message: `Pengajuan peminjaman "${bookTitles}" telah resmi dialihkan kepada ${user.full_name}.`.slice(
+          0,
+          980
+        ),
+        borrower_name: user.full_name,
+        book_title: bookTitles,
+        due_date_str: '-',
+        due_time_str: '-',
+        remaining_info: 'Pengalihan peminjam dikonfirmasi',
+        fine_info: 'Rp0',
+        is_read: 0,
+        created_at: nowIso,
+      });
+      idx++;
+    }
+
+    batch.set(doc(db, 'notifications', String(nIds[idx])), {
+      id: nIds[idx],
+      user_id: user.id,
       loan_id: loan.id,
       type: 'Ganti Peminjam',
       dedup_key: null,
-      title: `Pengalihan Peminjam Selesai (${loan.loan_code})`,
-      message: `Pengajuan peminjaman "${bookTitles}" telah resmi dialihkan kepada ${user.full_name}.`,
+      title: `Pengalihan Peminjam Berhasil (${loan.loan_code})`,
+      message: `Anda telah mengonfirmasi pengalihan peminjaman untuk buku "${bookTitles}". Status saat ini: Menunggu persetujuan pustakawan.`.slice(
+        0,
+        980
+      ),
       borrower_name: user.full_name,
       book_title: bookTitles,
       due_date_str: '-',
       due_time_str: '-',
-      remaining_info: 'Pengalihan peminjam dikonfirmasi',
+      remaining_info: 'Anda tercatat sebagai peminjam resmi',
       fine_info: 'Rp0',
       is_read: 0,
       created_at: nowIso,
     });
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `borrower_changes/${reqId}`);
   }
-
-  insertNotificationIfUnique(db, {
-    user_id: user.id,
-    loan_id: loan.id,
-    type: 'Ganti Peminjam',
-    dedup_key: null,
-    title: `Pengalihan Peminjam Berhasil (${loan.loan_code})`,
-    message: `Anda telah mengonfirmasi pengalihan peminjaman untuk buku "${bookTitles}". Status saat ini: Menunggu persetujuan pustakawan.`,
-    borrower_name: user.full_name,
-    book_title: bookTitles,
-    due_date_str: '-',
-    due_time_str: '-',
-    remaining_info: 'Anda tercatat sebagai peminjam resmi',
-    fine_info: 'Rp0',
-    is_read: 0,
-    created_at: nowIso,
-  });
-
-  saveDb(db);
 }
 
 // ============================================================================
 // ADMIN / PUSTAKAWAN OPERATIONS
 // ============================================================================
-export function getAdminDashboard(): AdminDashboardStats {
-  const db = loadDb();
-  requireAdminUser(db);
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
+export async function getAdminDashboard(): Promise<AdminDashboardStats> {
+  await requireAdminUser();
+  await syncLoansAndNotificationsFirestore();
 
-  const totalBooks = db.books.length;
-  const totalStockCopies = db.books.reduce((s, b) => s + b.total_stock, 0);
-  const totalAvailableCopies = db.books.reduce((s, b) => s + b.available_stock, 0);
-  const totalBorrowedCopies = db.loan_items.filter(
+  const [books, categories, users, loans, loanItems] = await Promise.all([
+    fetchAllCollection<BookItem>('books'),
+    fetchAllCollection<CategoryItem>('categories'),
+    fetchAllCollection<StoredUser>('users'),
+    fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+  ]);
+
+  const totalBooks = books.length;
+  const totalStockCopies = books.reduce((s, b) => s + b.total_stock, 0);
+  const totalAvailableCopies = books.reduce((s, b) => s + b.available_stock, 0);
+  const totalBorrowedCopies = loanItems.filter(
     (li) => li.status === 'Sedang Dipinjam' || li.status === 'Terlambat'
   ).length;
 
-  const totalMahasiswa = db.users.filter((u) => u.role === 'mahasiswa').length;
-  const totalDosen = db.users.filter((u) => u.role === 'dosen').length;
-  const totalPendingLoans = db.loans.filter((l) => l.status === 'Menunggu').length;
-  const totalReturnedLoans = db.loans.filter((l) => l.status === 'Dikembalikan').length;
-  const totalOverdueLoans = db.loans.filter((l) => l.status === 'Terlambat').length;
-  const totalUnpaidFineAmount = db.loans
+  const totalMahasiswa = users.filter((u) => u.role === 'mahasiswa').length;
+  const totalDosen = users.filter((u) => u.role === 'dosen').length;
+  const totalPendingLoans = loans.filter((l) => l.status === 'Menunggu').length;
+  const totalReturnedLoans = loans.filter((l) => l.status === 'Dikembalikan').length;
+  const totalOverdueLoans = loans.filter((l) => l.status === 'Terlambat').length;
+  const totalUnpaidFineAmount = loans
     .filter((l) => l.fine_status === 'Belum dibayar')
     .reduce((s, l) => s + l.fine_amount, 0);
 
@@ -1294,13 +1823,13 @@ export function getAdminDashboard(): AdminDashboardStats {
       month: 'short',
     }).format(d);
 
-    const borrowedDay = db.loans.filter(
+    const borrowedDay = loans.filter(
       (l) => l.borrowed_at && getJakartaParts(new Date(l.borrowed_at)).isoDate === parts.isoDate
     ).length;
-    const requestedDay = db.loans.filter(
+    const requestedDay = loans.filter(
       (l) => getJakartaParts(new Date(l.requested_at)).isoDate === parts.isoDate
     ).length;
-    const returnedDay = db.loans.filter(
+    const returnedDay = loans.filter(
       (l) => l.returned_at && getJakartaParts(new Date(l.returned_at)).isoDate === parts.isoDate
     ).length;
 
@@ -1311,8 +1840,8 @@ export function getAdminDashboard(): AdminDashboardStats {
     });
   }
 
-  const categoryBreakdown = db.categories.map((c) => {
-    const catBooks = db.books.filter((b) => b.category_id === c.id);
+  const categoryBreakdown = categories.map((c) => {
+    const catBooks = books.filter((b) => b.category_id === c.id);
     return {
       name: c.name,
       totalBooks: catBooks.length,
@@ -1336,52 +1865,58 @@ export function getAdminDashboard(): AdminDashboardStats {
   };
 }
 
-export function getAdminLoans(): LoanRecord[] {
-  const db = loadDb();
-  requireAdminUser(db);
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
-  return hydrateLoansList(db, db.loans);
+export async function getAdminLoans(): Promise<LoanRecord[]> {
+  await requireAdminUser();
+  const [loans, users, loanItems, historyLogs, borrowerChanges] = await Promise.all([
+    fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<StoredUser>('users'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+    fetchAllCollection<LoanHistoryLog>('loan_history'),
+    fetchAllCollection<StoredBorrowerChange>('borrower_changes'),
+  ]);
+
+  return hydrateLoansList(loans, users, loanItems, historyLogs, borrowerChanges);
 }
 
-export function getAdminMembers(role?: UserRole): UserProfile[] {
-  const db = loadDb();
-  requireAdminUser(db);
-  return db.users
+export async function getAdminMembers(role?: UserRole): Promise<UserProfile[]> {
+  await requireAdminUser();
+  const [users, loans, loanItems] = await Promise.all([
+    fetchAllCollection<StoredUser>('users'),
+    fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<StoredLoanItem>('loan_items'),
+  ]);
+
+  return users
     .filter((u) => (role ? u.role === role : u.role === 'mahasiswa' || u.role === 'dosen'))
     .sort((a, b) => b.id - a.id)
     .map((u) => ({
-      ...stripPassword(u),
-      active_loans_count: getActiveLoanItemCount(db, u.id),
+      ...stripSecrets(u),
+      active_loans_count: getActiveLoanItemCountFromArrays(loans, loanItems, u.id),
     }));
 }
 
-export function getAdminNotifications(): NotificationItem[] {
-  const db = loadDb();
-  requireAdminUser(db);
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
-  return [...db.notifications].sort((a, b) => b.id - a.id).slice(0, 150);
+export async function getAdminNotifications(): Promise<NotificationItem[]> {
+  await requireAdminUser();
+  const notifications = await fetchAllCollection<StoredNotification>('notifications');
+  return notifications.sort((a, b) => b.id - a.id).slice(0, 150);
 }
 
-export function triggerAdminNotificationSync(): void {
-  const db = loadDb();
-  requireAdminUser(db);
-  syncLoansAndNotificationsInternal(db);
-  saveDb(db);
+export async function triggerAdminNotificationSync(): Promise<void> {
+  await requireAdminUser();
+  await syncLoansAndNotificationsFirestore();
 }
 
-export function getAdminReports() {
-  const db = loadDb();
-  requireAdminUser(db);
-  if (syncLoansAndNotificationsInternal(db)) {
-    saveDb(db);
-  }
+export async function getAdminReports() {
+  await requireAdminUser();
+  const [loans, books, categories, users] = await Promise.all([
+    fetchAllCollection<StoredLoan>('loans'),
+    fetchAllCollection<BookItem>('books'),
+    fetchAllCollection<CategoryItem>('categories'),
+    fetchAllCollection<StoredUser>('users'),
+  ]);
 
   const statusMap = new Map<string, number>();
-  for (const l of db.loans) {
+  for (const l of loans) {
     statusMap.set(l.status, (statusMap.get(l.status) || 0) + 1);
   }
   const statusSummary = Array.from(statusMap.entries()).map(([status, count]) => ({
@@ -1389,24 +1924,24 @@ export function getAdminReports() {
     count,
   }));
 
-  const topBooks = [...db.books]
+  const topBooks = [...books]
     .sort((a, b) => b.borrow_count - a.borrow_count)
     .slice(0, 10)
     .map((b) => ({
       book_code: b.book_code,
       title: b.title,
       author: b.author,
-      category_name: db.categories.find((c) => c.id === b.category_id)?.name || '-',
+      category_name: categories.find((c) => c.id === b.category_id)?.name || '-',
       borrow_count: b.borrow_count,
       total_stock: b.total_stock,
       available_stock: b.available_stock,
     }));
 
-  const fineRecords = db.loans
+  const fineRecords = loans
     .filter((l) => l.fine_amount > 0)
     .sort((a, b) => b.id - a.id)
     .map((l) => {
-      const u = db.users.find((usr) => usr.id === l.user_id);
+      const u = users.find((usr) => usr.id === l.user_id);
       return {
         loan_code: l.loan_code,
         full_name: u?.full_name || '-',
@@ -1423,7 +1958,7 @@ export function getAdminReports() {
   return { statusSummary, topBooks, fineRecords };
 }
 
-export function createBookByAdmin(input: {
+export async function createBookByAdmin(input: {
   book_code: string;
   isbn: string;
   title: string;
@@ -1438,12 +1973,15 @@ export function createBookByAdmin(input: {
   total_stock: number;
   cover_image?: string;
   description?: string;
-}): BookItem {
-  const db = loadDb();
-  requireAdminUser(db);
+}): Promise<BookItem> {
+  await requireAdminUser();
+  const [books, categories] = await Promise.all([
+    fetchAllCollection<BookItem>('books'),
+    fetchAllCollection<CategoryItem>('categories'),
+  ]);
 
   const code = input.book_code.trim();
-  if (db.books.some((b) => b.book_code.toLowerCase() === code.toLowerCase())) {
+  if (books.some((b) => b.book_code.toLowerCase() === code.toLowerCase())) {
     throw new Error('Kode buku sudah digunakan.');
   }
   const stockNum = Number(input.total_stock);
@@ -1451,10 +1989,13 @@ export function createBookByAdmin(input: {
     throw new Error('Jumlah stok harus berupa bilangan bulat >= 0.');
   }
 
+  const allocated = await allocateIds({ book: 1 });
+  const newId = allocated.book![0];
   const now = new Date().toISOString();
-  const category = db.categories.find((c) => c.id === Number(input.category_id));
+  const category = categories.find((c) => c.id === Number(input.category_id));
+
   const book: BookItem = {
-    id: db.nextIds.book++,
+    id: newId,
     book_code: code,
     isbn: input.isbn.trim(),
     title: input.title.trim(),
@@ -1470,18 +2011,21 @@ export function createBookByAdmin(input: {
     total_stock: stockNum,
     available_stock: stockNum,
     cover_image: input.cover_image?.trim() || 'svg:auto',
-    description: input.description?.trim() || '',
+    description: (input.description?.trim() || '').slice(0, 1450),
     borrow_count: 0,
     created_at: now,
     updated_at: now,
   };
 
-  db.books.push(book);
-  saveDb(db);
+  try {
+    await setDoc(doc(db, 'books', String(newId)), book);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `books/${newId}`);
+  }
   return book;
 }
 
-export function updateBookByAdmin(
+export async function updateBookByAdmin(
   id: number,
   input: {
     book_code: string;
@@ -1499,15 +2043,18 @@ export function updateBookByAdmin(
     cover_image?: string;
     description?: string;
   }
-): BookItem {
-  const db = loadDb();
-  requireAdminUser(db);
+): Promise<BookItem> {
+  await requireAdminUser();
+  const [books, categories] = await Promise.all([
+    fetchAllCollection<BookItem>('books'),
+    fetchAllCollection<CategoryItem>('categories'),
+  ]);
 
-  const book = db.books.find((b) => b.id === id);
+  const book = books.find((b) => b.id === id);
   if (!book) throw new Error('Buku tidak ditemukan.');
 
   const code = input.book_code.trim();
-  if (db.books.some((b) => b.id !== id && b.book_code.toLowerCase() === code.toLowerCase())) {
+  if (books.some((b) => b.id !== id && b.book_code.toLowerCase() === code.toLowerCase())) {
     throw new Error('Kode buku sudah digunakan oleh buku lain.');
   }
 
@@ -1519,58 +2066,86 @@ export function updateBookByAdmin(
     );
   }
 
-  const category = db.categories.find((c) => c.id === Number(input.category_id));
-  book.book_code = code;
-  book.isbn = input.isbn.trim();
-  book.title = input.title.trim();
-  book.author = input.author.trim();
-  book.publisher = input.publisher.trim();
-  book.publish_year = Number(input.publish_year);
-  book.category_id = Number(input.category_id);
-  book.category_name = category?.name || book.category_name;
-  book.subfield = input.subfield.trim();
-  book.study_program = input.study_program.trim();
-  book.classification_no = input.classification_no.trim();
-  book.shelf_location = input.shelf_location.trim();
-  book.total_stock = newTotalStock;
-  book.available_stock = newTotalStock - activeReservedOrBorrowed;
-  book.cover_image = input.cover_image?.trim() || book.cover_image;
-  book.description = input.description?.trim() || '';
-  book.updated_at = new Date().toISOString();
+  const category = categories.find((c) => c.id === Number(input.category_id));
+  const updated: BookItem = {
+    ...book,
+    book_code: code,
+    isbn: input.isbn.trim(),
+    title: input.title.trim(),
+    author: input.author.trim(),
+    publisher: input.publisher.trim(),
+    publish_year: Number(input.publish_year),
+    category_id: Number(input.category_id),
+    category_name: category?.name || book.category_name || '-',
+    subfield: input.subfield.trim(),
+    study_program: input.study_program.trim(),
+    classification_no: input.classification_no.trim(),
+    shelf_location: input.shelf_location.trim(),
+    total_stock: newTotalStock,
+    available_stock: newTotalStock - activeReservedOrBorrowed,
+    cover_image: input.cover_image?.trim() || book.cover_image || 'svg:auto',
+    description: (input.description?.trim() || '').slice(0, 1450),
+    updated_at: new Date().toISOString(),
+  };
 
-  saveDb(db);
-  return book;
+  try {
+    await updateDoc(doc(db, 'books', String(id)), {
+      book_code: updated.book_code,
+      isbn: updated.isbn,
+      title: updated.title,
+      author: updated.author,
+      publisher: updated.publisher,
+      publish_year: updated.publish_year,
+      category_id: updated.category_id,
+      category_name: updated.category_name,
+      subfield: updated.subfield,
+      study_program: updated.study_program,
+      classification_no: updated.classification_no,
+      shelf_location: updated.shelf_location,
+      total_stock: updated.total_stock,
+      available_stock: updated.available_stock,
+      cover_image: updated.cover_image,
+      description: updated.description,
+      updated_at: updated.updated_at,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `books/${id}`);
+  }
+  return updated;
 }
 
-export function deleteBookByAdmin(id: number): void {
-  const db = loadDb();
-  requireAdminUser(db);
-
+export async function deleteBookByAdmin(id: number): Promise<void> {
+  await requireAdminUser();
+  const itemsSnap = await getDocs(
+    query(collection(db, 'loan_items'), where('book_id', '==', id))
+  );
+  const items = itemsSnap.docs.map((d) => d.data() as StoredLoanItem);
   const activeSet = new Set(['Menunggu', 'Disetujui', 'Siap Diambil', 'Sedang Dipinjam', 'Terlambat']);
-  const hasActive = db.loan_items.some((li) => li.book_id === id && activeSet.has(li.status));
-  if (hasActive) {
+
+  if (items.some((li) => activeSet.has(li.status))) {
     throw new Error(
       'Buku tidak dapat dihapus karena masih terkait dengan transaksi peminjaman aktif.'
     );
   }
-  const hasAny = db.loan_items.some((li) => li.book_id === id);
-  if (hasAny) {
+  if (items.length > 0) {
     throw new Error(
       'Buku memiliki riwayat transaksi di arsip sirkulasi. Setel stok menjadi 0 bila ingin menghentikan peminjaman.'
     );
   }
 
-  db.books = db.books.filter((b) => b.id !== id);
-  saveDb(db);
+  try {
+    await deleteDoc(doc(db, 'books', String(id)));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `books/${id}`);
+  }
 }
 
-export function updateLoanStatusByAdmin(
+export async function updateLoanStatusByAdmin(
   loanId: number,
   nextStatus: LoanStatus,
   rejectionReason?: string
-): void {
-  const db = loadDb();
-  const admin = requireAdminUser(db);
+): Promise<void> {
+  const admin = await requireAdminUser();
 
   const allowedTargets: LoanStatus[] = [
     'Disetujui',
@@ -1583,19 +2158,53 @@ export function updateLoanStatusByAdmin(
     throw new Error('Status transaksi tujuan tidak valid.');
   }
 
-  const loan = db.loans.find((l) => l.id === loanId);
-  if (!loan) throw new Error('Transaksi tidak ditemukan.');
+  const loanRef = doc(db, 'loans', String(loanId));
+  const loanSnap = await getDoc(loanRef);
+  if (!loanSnap.exists()) throw new Error('Transaksi tidak ditemukan.');
+  const loan = loanSnap.data() as StoredLoan;
 
   if (loan.status === 'Dikembalikan' || loan.status === 'Dibatalkan' || loan.status === 'Ditolak') {
     throw new Error('Transisi status transaksi tidak diizinkan.');
   }
 
-  const borrower = db.users.find((u) => u.id === loan.user_id);
-  const items = db.loan_items.filter((li) => li.loan_id === loanId);
-  const bookTitles = items.map((i) => i.title).join('; ');
+  const [settings, borrower, itemSnap, changeSnap] = await Promise.all([
+    fetchSettings(),
+    fetchUserById(loan.user_id),
+    getDocs(query(collection(db, 'loan_items'), where('loan_id', '==', loanId))),
+    getDocs(
+      query(
+        collection(db, 'borrower_changes'),
+        where('loan_id', '==', loanId),
+        where('status', '==', 'Menunggu Konfirmasi')
+      )
+    ),
+  ]);
+
+  const items = itemSnap.docs.map((d) => d.data() as StoredLoanItem);
+  const bookTitles = items.map((i) => i.title).join('; ').slice(0, 580);
   const now = new Date();
   const nowIso = now.toISOString();
   const prevStatus = loan.status;
+
+  const bookRefs = new Map<number, BookItem>();
+  for (const item of items) {
+    if (!bookRefs.has(item.book_id)) {
+      const bs = await getDoc(doc(db, 'books', String(item.book_id)));
+      if (bs.exists()) bookRefs.set(item.book_id, bs.data() as BookItem);
+    }
+  }
+
+  const allocated = await allocateIds({
+    history: 1,
+    notification: borrower ? 1 : 0,
+  });
+  const historyId = allocated.history![0];
+  const notifId = borrower ? allocated.notification![0] : null;
+
+  const batch = writeBatch(db);
+  let nextDueAt = loan.due_at;
+  let nextFineAmount = loan.fine_amount;
+  let nextFineStatus = loan.fine_status;
 
   if (nextStatus === 'Disetujui' || nextStatus === 'Siap Diambil' || nextStatus === 'Sedang Dipinjam') {
     if (nextStatus === 'Disetujui' && loan.status !== 'Menunggu') {
@@ -1611,83 +2220,101 @@ export function updateLoanStatusByAdmin(
       throw new Error('Transisi status transaksi tidak diizinkan.');
     }
 
-    // Reserve stock atomically if not yet reserved
     for (const item of items) {
       if (item.stock_deducted === 0) {
-        const book = db.books.find((b) => b.id === item.book_id);
+        const book = bookRefs.get(item.book_id);
         if (!book || book.available_stock <= 0) {
           throw new Error(`Stok buku "${item.title}" tidak mencukupi.`);
         }
       }
     }
+
     for (const item of items) {
+      const book = bookRefs.get(item.book_id)!;
+      let nextDeducted = item.stock_deducted;
       if (item.stock_deducted === 0) {
-        const book = db.books.find((b) => b.id === item.book_id)!;
         book.available_stock -= 1;
-        book.updated_at = nowIso;
-        item.stock_deducted = 1;
+        nextDeducted = 1;
+        batch.update(doc(db, 'books', String(book.id)), {
+          available_stock: book.available_stock,
+          updated_at: nowIso,
+        });
       }
-      item.status = nextStatus;
+      batch.update(doc(db, 'loan_items', String(item.id)), {
+        stock_deducted: nextDeducted,
+        status: nextStatus,
+      });
     }
 
     if (nextStatus === 'Disetujui') {
-      loan.status = 'Disetujui';
-      loan.approved_at = nowIso;
+      batch.update(loanRef, {
+        status: 'Disetujui',
+        approved_at: nowIso,
+        processed_by: admin.id,
+        updated_at: nowIso,
+      });
     } else if (nextStatus === 'Siap Diambil') {
-      loan.status = 'Siap Diambil';
-      loan.approved_at = loan.approved_at || nowIso;
-      loan.ready_at = nowIso;
+      batch.update(loanRef, {
+        status: 'Siap Diambil',
+        approved_at: loan.approved_at || nowIso,
+        ready_at: nowIso,
+        processed_by: admin.id,
+        updated_at: nowIso,
+      });
     } else {
-      const dueAtIso = calculateDueDate(
-        now,
-        db.settings.loan_duration_days,
-        db.settings.return_cutoff_time
+      nextDueAt = calculateDueDate(now, settings.loan_duration_days, settings.return_cutoff_time);
+      batch.update(loanRef, {
+        status: 'Sedang Dipinjam',
+        approved_at: loan.approved_at || nowIso,
+        ready_at: loan.ready_at || nowIso,
+        borrowed_at: nowIso,
+        due_at: nextDueAt,
+        processed_by: admin.id,
+        updated_at: nowIso,
+      });
+      changeSnap.docs.forEach((d) =>
+        batch.update(d.ref, { status: 'Dibatalkan', resolved_at: nowIso })
       );
-      loan.status = 'Sedang Dipinjam';
-      loan.approved_at = loan.approved_at || nowIso;
-      loan.ready_at = loan.ready_at || nowIso;
-      loan.borrowed_at = nowIso;
-      loan.due_at = dueAtIso;
-
-      for (const bc of db.borrower_changes) {
-        if (bc.loan_id === loanId && bc.status === 'Menunggu Konfirmasi') {
-          bc.status = 'Dibatalkan';
-          bc.resolved_at = nowIso;
+      for (const item of items) {
+        const book = bookRefs.get(item.book_id);
+        if (book) {
+          book.borrow_count += 1;
+          batch.update(doc(db, 'books', String(book.id)), {
+            borrow_count: book.borrow_count,
+            updated_at: nowIso,
+          });
         }
       }
-      for (const item of items) {
-        const book = db.books.find((b) => b.id === item.book_id);
-        if (book) book.borrow_count += 1;
-      }
     }
-    loan.processed_by = admin.id;
-    loan.updated_at = nowIso;
   } else if (nextStatus === 'Ditolak') {
     if (!['Menunggu', 'Disetujui', 'Siap Diambil'].includes(loan.status)) {
       throw new Error('Transisi status transaksi tidak diizinkan.');
     }
     for (const item of items) {
       if (item.stock_deducted === 1) {
-        const book = db.books.find((b) => b.id === item.book_id);
+        const book = bookRefs.get(item.book_id);
         if (book) {
           book.available_stock = Math.min(book.total_stock, book.available_stock + 1);
-          book.updated_at = nowIso;
+          batch.update(doc(db, 'books', String(book.id)), {
+            available_stock: book.available_stock,
+            updated_at: nowIso,
+          });
         }
-        item.stock_deducted = 0;
       }
-      item.status = 'Ditolak';
+      batch.update(doc(db, 'loan_items', String(item.id)), {
+        stock_deducted: 0,
+        status: 'Ditolak',
+      });
     }
-    loan.status = 'Ditolak';
-    loan.rejection_reason = rejectionReason?.trim() || 'Ditolak oleh pustakawan';
-    loan.processed_by = admin.id;
-    loan.updated_at = nowIso;
-
-    for (const bc of db.borrower_changes) {
-      if (bc.loan_id === loanId && bc.status === 'Menunggu Konfirmasi') {
-        bc.status = 'Dibatalkan';
-        bc.resolved_at = nowIso;
-      }
-    }
+    batch.update(loanRef, {
+      status: 'Ditolak',
+      rejection_reason: (rejectionReason?.trim() || 'Ditolak oleh pustakawan').slice(0, 480),
+      processed_by: admin.id,
+      updated_at: nowIso,
+    });
+    changeSnap.docs.forEach((d) =>
+      batch.update(d.ref, { status: 'Dibatalkan', resolved_at: nowIso })
+    );
   } else if (nextStatus === 'Dikembalikan') {
     if (!['Sedang Dipinjam', 'Terlambat'].includes(loan.status)) {
       throw new Error('Transisi status transaksi tidak diizinkan.');
@@ -1696,65 +2323,73 @@ export function updateLoanStatusByAdmin(
       loan.due_at,
       now,
       items.length,
-      db.settings.fine_per_book_per_day
+      settings.fine_per_book_per_day
     );
-    const fineStatus =
+    nextFineAmount = fineAmount;
+    nextFineStatus =
       fineAmount > 0
         ? loan.fine_status === 'Sudah dibayar'
           ? 'Sudah dibayar'
           : 'Belum dibayar'
         : 'Tidak ada denda';
 
-    const perItemFine = daysLate * db.settings.fine_per_book_per_day;
+    const perItemFine = daysLate * settings.fine_per_book_per_day;
     for (const item of items) {
       if (item.stock_deducted === 1) {
-        const book = db.books.find((b) => b.id === item.book_id);
+        const book = bookRefs.get(item.book_id);
         if (book) {
           book.available_stock = Math.min(book.total_stock, book.available_stock + 1);
-          book.updated_at = nowIso;
+          batch.update(doc(db, 'books', String(book.id)), {
+            available_stock: book.available_stock,
+            updated_at: nowIso,
+          });
         }
       }
-      item.stock_deducted = 0;
-      item.status = 'Dikembalikan';
-      item.returned_at = nowIso;
-      item.fine_amount = perItemFine;
+      batch.update(doc(db, 'loan_items', String(item.id)), {
+        stock_deducted: 0,
+        status: 'Dikembalikan',
+        returned_at: nowIso,
+        fine_amount: perItemFine,
+      });
     }
 
-    loan.status = 'Dikembalikan';
-    loan.returned_at = nowIso;
-    loan.fine_amount = fineAmount;
-    loan.fine_status = fineStatus;
-    loan.processed_by = admin.id;
-    loan.updated_at = nowIso;
+    batch.update(loanRef, {
+      status: 'Dikembalikan',
+      returned_at: nowIso,
+      fine_amount: nextFineAmount,
+      fine_status: nextFineStatus,
+      processed_by: admin.id,
+      updated_at: nowIso,
+    });
   }
 
-  db.loan_history.push({
-    id: db.nextIds.history++,
-    loan_id: loan.id,
+  batch.set(doc(db, 'loan_history', String(historyId)), {
+    id: historyId,
+    loan_id: loanId,
     actor_id: admin.id,
     actor_name: admin.full_name,
     action: 'Perubahan Status',
     old_value: prevStatus,
     new_value: nextStatus,
-    detail: rejectionReason?.trim()
+    detail: (rejectionReason?.trim()
       ? `Status diubah menjadi ${nextStatus}. Catatan: ${rejectionReason.trim()}`
-      : `Status transaksi diperbarui menjadi ${nextStatus} oleh ${admin.full_name}.`,
+      : `Status transaksi diperbarui menjadi ${nextStatus} oleh ${admin.full_name}.`
+    ).slice(0, 580),
     created_at: nowIso,
   });
 
-  if (borrower) {
-    const dueDateStr = loan.due_at ? formatJakartaDateLong(loan.due_at) : '-';
-    const dueTimeStr = loan.due_at
-      ? `${db.settings.return_cutoff_time.replace(':', '.')} WIB`
-      : '-';
+  if (borrower && notifId !== null) {
+    const dueDateStr = nextDueAt ? formatJakartaDateLong(nextDueAt) : '-';
+    const dueTimeStr = nextDueAt ? `${settings.return_cutoff_time.replace(':', '.')} WIB` : '-';
     const fineInfo =
-      loan.fine_amount > 0
-        ? `${formatRupiahLocal(loan.fine_amount)} (${loan.fine_status})`
+      nextFineAmount > 0
+        ? `${formatRupiahLocal(nextFineAmount)} (${nextFineStatus})`
         : 'Tidak ada denda (Rp0)';
 
-    insertNotificationIfUnique(db, {
+    batch.set(doc(db, 'notifications', String(notifId)), {
+      id: notifId,
       user_id: loan.user_id,
-      loan_id: loan.id,
+      loan_id: loanId,
       type: 'Status',
       dedup_key: null,
       title: `Status Peminjaman: ${nextStatus} (${loan.loan_code})`,
@@ -1762,7 +2397,7 @@ export function updateLoanStatusByAdmin(
         nextStatus === 'Sedang Dipinjam'
           ? ` Batas pengembalian: ${dueDateStr} pukul ${dueTimeStr}.`
           : ''
-      }`,
+      }`.slice(0, 980),
       borrower_name: borrower.full_name,
       book_title: bookTitles,
       due_date_str: dueDateStr,
@@ -1774,50 +2409,63 @@ export function updateLoanStatusByAdmin(
     });
   }
 
-  saveDb(db);
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
+  }
 }
 
-export function confirmFineByAdmin(loanId: number): void {
-  const db = loadDb();
-  const admin = requireAdminUser(db);
-  const loan = db.loans.find((l) => l.id === loanId);
-  if (!loan) throw new Error('Transaksi tidak ditemukan.');
+export async function confirmFineByAdmin(loanId: number): Promise<void> {
+  const admin = await requireAdminUser();
+  const loanRef = doc(db, 'loans', String(loanId));
+  const loanSnap = await getDoc(loanRef);
+  if (!loanSnap.exists()) throw new Error('Transaksi tidak ditemukan.');
+  const loan = loanSnap.data() as StoredLoan;
   if (loan.fine_amount <= 0) throw new Error('Transaksi ini tidak memiliki tagihan denda.');
 
+  const allocated = await allocateIds({ history: 1 });
+  const historyId = allocated.history![0];
   const nowIso = new Date().toISOString();
-  const prevFineStatus = loan.fine_status;
-  loan.fine_status = 'Sudah dibayar';
-  loan.fine_paid_at = nowIso;
-  loan.updated_at = nowIso;
 
-  db.loan_history.push({
-    id: db.nextIds.history++,
-    loan_id: loan.id,
-    actor_id: admin.id,
-    actor_name: admin.full_name,
-    action: 'Pembayaran Denda',
-    old_value: prevFineStatus,
-    new_value: 'Sudah dibayar',
-    detail: `Pembayaran denda sebesar ${formatRupiahLocal(loan.fine_amount)} dikonfirmasi oleh ${admin.full_name}.`,
-    created_at: nowIso,
-  });
-
-  saveDb(db);
+  try {
+    const batch = writeBatch(db);
+    batch.update(loanRef, {
+      fine_status: 'Sudah dibayar',
+      fine_paid_at: nowIso,
+      updated_at: nowIso,
+    });
+    batch.set(doc(db, 'loan_history', String(historyId)), {
+      id: historyId,
+      loan_id: loanId,
+      actor_id: admin.id,
+      actor_name: admin.full_name,
+      action: 'Pembayaran Denda',
+      old_value: loan.fine_status,
+      new_value: 'Sudah dibayar',
+      detail: `Pembayaran denda sebesar ${formatRupiahLocal(loan.fine_amount)} dikonfirmasi oleh ${admin.full_name}.`,
+      created_at: nowIso,
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `loans/${loanId}`);
+  }
 }
 
-export function requestBorrowerChangeByAdmin(
+export async function requestBorrowerChangeByAdmin(
   loanId: number,
   toUserId: number,
   reason: string
-): void {
-  const db = loadDb();
-  const admin = requireAdminUser(db);
+): Promise<void> {
+  const admin = await requireAdminUser();
   if (!Number.isFinite(toUserId) || !reason.trim()) {
     throw new Error('Pilih pengguna pengganti terdaftar dan sertakan alasan perubahan peminjam.');
   }
 
-  const loan = db.loans.find((l) => l.id === loanId);
-  if (!loan) throw new Error('Transaksi tidak ditemukan.');
+  const loanRef = doc(db, 'loans', String(loanId));
+  const loanSnap = await getDoc(loanRef);
+  if (!loanSnap.exists()) throw new Error('Transaksi tidak ditemukan.');
+  const loan = loanSnap.data() as StoredLoan;
   if (loan.status !== 'Menunggu') {
     throw new Error(
       'Penggantian peminjam hanya diperbolehkan saat status masih Menunggu (sebelum disetujui atau buku diserahkan).'
@@ -1827,236 +2475,303 @@ export function requestBorrowerChangeByAdmin(
     throw new Error('Pengguna pengganti tidak boleh sama dengan peminjam saat ini.');
   }
 
-  const targetUser = db.users.find(
-    (u) => u.id === toUserId && (u.role === 'mahasiswa' || u.role === 'dosen') && u.is_active === 1
-  );
-  if (!targetUser) throw new Error('Pengguna pengganti tidak ditemukan.');
+  const [targetUser, fromUser, allLoans, allLoanItems, settings, existingChangesSnap] =
+    await Promise.all([
+      fetchUserById(toUserId),
+      fetchUserById(loan.user_id),
+      fetchAllCollection<StoredLoan>('loans'),
+      fetchAllCollection<StoredLoanItem>('loan_items'),
+      fetchSettings(),
+      getDocs(
+        query(
+          collection(db, 'borrower_changes'),
+          where('loan_id', '==', loanId),
+          where('status', '==', 'Menunggu Konfirmasi')
+        )
+      ),
+    ]);
 
-  const fromUser = db.users.find((u) => u.id === loan.user_id);
-  const items = db.loan_items.filter((li) => li.loan_id === loanId);
-  const bookTitles = items.map((i) => i.title).join('; ');
-  const targetActive = getActiveLoanItemCount(db, toUserId);
-  if (targetActive + items.length > db.settings.max_books_per_user) {
+  if (
+    !targetUser ||
+    (targetUser.role !== 'mahasiswa' && targetUser.role !== 'dosen') ||
+    targetUser.is_active !== 1
+  ) {
+    throw new Error('Pengguna pengganti tidak ditemukan.');
+  }
+
+  const items = allLoanItems.filter((li) => li.loan_id === loanId);
+  const bookTitles = items.map((i) => i.title).join('; ').slice(0, 580);
+  const targetActive = getActiveLoanItemCountFromArrays(allLoans, allLoanItems, toUserId);
+  if (targetActive + items.length > settings.max_books_per_user) {
     throw new Error(
-      `Kuota peminjaman pengguna pengganti tidak mencukupi (aktif ${targetActive} dari maksimal ${db.settings.max_books_per_user} buku).`
+      `Kuota peminjaman pengguna pengganti tidak mencukupi (aktif ${targetActive} dari maksimal ${settings.max_books_per_user} buku).`
     );
   }
 
+  const allocated = await allocateIds({
+    borrower_change: 1,
+    history: 1,
+    notification: 1,
+  });
+  const bcId = allocated.borrower_change![0];
+  const historyId = allocated.history![0];
+  const notifId = allocated.notification![0];
   const nowIso = new Date().toISOString();
-  for (const bc of db.borrower_changes) {
-    if (bc.loan_id === loanId && bc.status === 'Menunggu Konfirmasi') {
-      bc.status = 'Dibatalkan';
-      bc.resolved_at = nowIso;
-    }
+
+  try {
+    const batch = writeBatch(db);
+    existingChangesSnap.docs.forEach((d) =>
+      batch.update(d.ref, { status: 'Dibatalkan', resolved_at: nowIso })
+    );
+    batch.set(doc(db, 'borrower_changes', String(bcId)), {
+      id: bcId,
+      loan_id: loanId,
+      from_user_id: loan.user_id,
+      to_user_id: toUserId,
+      initiated_by_admin_id: admin.id,
+      status: 'Menunggu Konfirmasi',
+      reason: reason.trim().slice(0, 480),
+      created_at: nowIso,
+      resolved_at: null,
+    });
+    batch.set(doc(db, 'loan_history', String(historyId)), {
+      id: historyId,
+      loan_id: loanId,
+      actor_id: admin.id,
+      actor_name: admin.full_name,
+      action: 'Usulan Penggantian Peminjam',
+      old_value: fromUser?.full_name || '-',
+      new_value: `${targetUser.full_name} (Menunggu Konfirmasi)`,
+      detail: `Admin mengusulkan penggantian peminjam kepada ${targetUser.full_name}. Alasan: ${reason.trim()}`.slice(
+        0,
+        580
+      ),
+      created_at: nowIso,
+    });
+    batch.set(doc(db, 'notifications', String(notifId)), {
+      id: notifId,
+      user_id: toUserId,
+      loan_id: loanId,
+      type: 'Ganti Peminjam',
+      dedup_key: null,
+      title: `Konfirmasi Pengalihan Peminjam (${loan.loan_code})`,
+      message: `Pustakawan mengusulkan pengalihan pengajuan peminjaman buku "${bookTitles}" dari ${fromUser?.full_name || '-'} kepada Anda. Silakan konfirmasi pada halaman Peminjaman Saya atau Notifikasi.`.slice(
+        0,
+        980
+      ),
+      borrower_name: targetUser.full_name,
+      book_title: bookTitles,
+      due_date_str: '-',
+      due_time_str: '-',
+      remaining_info: 'Menunggu konfirmasi Anda',
+      fine_info: 'Rp0',
+      is_read: 0,
+      created_at: nowIso,
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `borrower_changes/${bcId}`);
   }
-
-  db.borrower_changes.push({
-    id: db.nextIds.borrower_change++,
-    loan_id: loanId,
-    from_user_id: loan.user_id,
-    to_user_id: toUserId,
-    initiated_by_admin_id: admin.id,
-    status: 'Menunggu Konfirmasi',
-    reason: reason.trim(),
-    created_at: nowIso,
-    resolved_at: null,
-  });
-
-  db.loan_history.push({
-    id: db.nextIds.history++,
-    loan_id: loanId,
-    actor_id: admin.id,
-    actor_name: admin.full_name,
-    action: 'Usulan Penggantian Peminjam',
-    old_value: fromUser?.full_name || '-',
-    new_value: `${targetUser.full_name} (Menunggu Konfirmasi)`,
-    detail: `Admin mengusulkan penggantian peminjam kepada ${targetUser.full_name}. Alasan: ${reason.trim()}`,
-    created_at: nowIso,
-  });
-
-  insertNotificationIfUnique(db, {
-    user_id: toUserId,
-    loan_id: loanId,
-    type: 'Ganti Peminjam',
-    dedup_key: null,
-    title: `Konfirmasi Pengalihan Peminjam (${loan.loan_code})`,
-    message: `Pustakawan mengusulkan pengalihan pengajuan peminjaman buku "${bookTitles}" dari ${fromUser?.full_name || '-'} kepada Anda. Silakan konfirmasi pada halaman Peminjaman Saya atau Notifikasi.`,
-    borrower_name: targetUser.full_name,
-    book_title: bookTitles,
-    due_date_str: '-',
-    due_time_str: '-',
-    remaining_info: 'Menunggu konfirmasi Anda',
-    fine_info: 'Rp0',
-    is_read: 0,
-    created_at: nowIso,
-  });
-
-  saveDb(db);
 }
 
-export function saveCategoryByAdmin(input: {
+export async function saveCategoryByAdmin(input: {
   id?: number;
   name: string;
   subfields: string[];
   description: string;
-}): void {
-  const db = loadDb();
-  requireAdminUser(db);
+}): Promise<void> {
+  await requireAdminUser();
   const name = input.name.trim();
-  const cleanSubs = input.subfields.map((s) => s.trim()).filter(Boolean);
+  const cleanSubs = input.subfields.map((s) => s.trim()).filter(Boolean).slice(0, 30);
   if (!name || cleanSubs.length === 0) {
     throw new Error('Nama kategori dan daftar sub-bidang wajib diisi.');
   }
 
+  const [categories, books] = await Promise.all([
+    fetchAllCollection<CategoryItem>('categories'),
+    fetchAllCollection<BookItem>('books'),
+  ]);
+
   if (input.id && input.id > 0) {
-    const cat = db.categories.find((c) => c.id === input.id);
+    const cat = categories.find((c) => c.id === input.id);
     if (!cat) throw new Error('Kategori tidak ditemukan.');
-    cat.name = name;
-    cat.subfields = cleanSubs;
-    cat.description = input.description.trim();
-    for (const b of db.books) {
-      if (b.category_id === cat.id) b.category_name = name;
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'categories', String(cat.id)), {
+        name,
+        subfields: cleanSubs,
+        description: input.description.trim().slice(0, 480),
+      });
+      books
+        .filter((b) => b.category_id === cat.id)
+        .forEach((b) =>
+          batch.update(doc(db, 'books', String(b.id)), {
+            category_name: name,
+            updated_at: new Date().toISOString(),
+          })
+        );
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `categories/${cat.id}`);
     }
   } else {
-    if (db.categories.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+    if (categories.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
       throw new Error('Kategori dengan nama tersebut sudah ada.');
     }
-    db.categories.push({
-      id: db.nextIds.category++,
-      name,
-      subfields: cleanSubs,
-      description: input.description.trim(),
-      created_at: new Date().toISOString(),
-    });
+    const allocated = await allocateIds({ category: 1 });
+    const newId = allocated.category![0];
+    try {
+      await setDoc(doc(db, 'categories', String(newId)), {
+        id: newId,
+        name,
+        subfields: cleanSubs,
+        description: input.description.trim().slice(0, 480),
+        created_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `categories/${newId}`);
+    }
   }
-
-  saveDb(db);
 }
 
-export function deleteCategoryByAdmin(id: number): void {
-  const db = loadDb();
-  requireAdminUser(db);
-  if (db.books.some((b) => b.category_id === id)) {
+export async function deleteCategoryByAdmin(id: number): Promise<void> {
+  await requireAdminUser();
+  const booksSnap = await getDocs(query(collection(db, 'books'), where('category_id', '==', id)));
+  if (!booksSnap.empty) {
     throw new Error('Kategori tidak dapat dihapus karena masih digunakan oleh koleksi buku.');
   }
-  db.categories = db.categories.filter((c) => c.id !== id);
-  saveDb(db);
+  try {
+    await deleteDoc(doc(db, 'categories', String(id)));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `categories/${id}`);
+  }
 }
 
-export function addStudyProgramByAdmin(input: {
+export async function addStudyProgramByAdmin(input: {
   faculty: string;
   name: string;
   code: string;
-}): void {
-  const db = loadDb();
-  requireAdminUser(db);
+}): Promise<void> {
+  await requireAdminUser();
   const name = input.name.trim();
   if (!input.faculty.trim() || !name || !input.code.trim()) {
     throw new Error('Fakultas, nama program studi, dan kode wajib diisi.');
   }
-  if (db.study_programs.some((sp) => sp.name.toLowerCase() === name.toLowerCase())) {
+  const programs = await fetchAllCollection<StudyProgramItem>('study_programs');
+  if (programs.some((sp) => sp.name.toLowerCase() === name.toLowerCase())) {
     throw new Error('Program studi tersebut sudah terdaftar.');
   }
-  db.study_programs.push({
-    id: db.nextIds.study_program++,
-    faculty: input.faculty.trim(),
-    name,
-    code: input.code.trim().toUpperCase(),
-    created_at: new Date().toISOString(),
-  });
-  saveDb(db);
+  const allocated = await allocateIds({ study_program: 1 });
+  const newId = allocated.study_program![0];
+  try {
+    await setDoc(doc(db, 'study_programs', String(newId)), {
+      id: newId,
+      faculty: input.faculty.trim(),
+      name,
+      code: input.code.trim().toUpperCase().slice(0, 20),
+      created_at: new Date().toISOString(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `study_programs/${newId}`);
+  }
 }
 
-export function deleteStudyProgramByAdmin(id: number): void {
-  const db = loadDb();
-  requireAdminUser(db);
-  db.study_programs = db.study_programs.filter((sp) => sp.id !== id);
-  saveDb(db);
+export async function deleteStudyProgramByAdmin(id: number): Promise<void> {
+  await requireAdminUser();
+  try {
+    await deleteDoc(doc(db, 'study_programs', String(id)));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `study_programs/${id}`);
+  }
 }
 
-export function updateSettingsByAdmin(input: {
+export async function updateSettingsByAdmin(input: {
   hours: DayOperationalConfig[];
   max_books_per_user: number;
   loan_duration_days: number;
   fine_per_book_per_day: number;
   return_cutoff_time: string;
   official_logo_data_url: string | null;
-}): void {
-  const db = loadDb();
-  requireAdminUser(db);
+}): Promise<void> {
+  await requireAdminUser();
 
   if (input.official_logo_data_url) {
     const isSafe = /^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(
       input.official_logo_data_url
     );
-    if (!isSafe || input.official_logo_data_url.length > 2_000_000) {
+    if (!isSafe || input.official_logo_data_url.length > 980_000) {
       throw new Error(
-        'Format logo resmi harus berupa gambar PNG, JPG, WEBP, atau SVG (maks 1,5 MB).'
+        'Format logo resmi harus berupa gambar PNG, JPG, WEBP, atau SVG (maks 700 KB).'
       );
     }
   }
 
-  db.settings = {
-    hours: input.hours.map((h) => ({
-      dayIndex: Number(h.dayIndex),
-      dayName: String(h.dayName),
-      isOpen: Boolean(h.isOpen),
-      openTime: String(h.openTime || '08:00').slice(0, 5),
-      closeTime: String(h.closeTime || '16:00').slice(0, 5),
-    })),
-    max_books_per_user: Math.max(1, Number(input.max_books_per_user)),
-    loan_duration_days: Math.max(1, Number(input.loan_duration_days)),
-    fine_per_book_per_day: Math.max(0, Number(input.fine_per_book_per_day)),
-    return_cutoff_time: String(input.return_cutoff_time || '16:00').slice(0, 5),
+  const current = await fetchSettings();
+  const next = sanitizeSettingsForRules({
+    hours: input.hours,
+    max_books_per_user: input.max_books_per_user,
+    loan_duration_days: input.loan_duration_days,
+    fine_per_book_per_day: input.fine_per_book_per_day,
+    return_cutoff_time: input.return_cutoff_time,
     official_logo_data_url: input.official_logo_data_url,
+    simulation_open_mode: Boolean(current.simulation_open_mode),
     updated_at: new Date().toISOString(),
-  };
+  });
 
-  saveDb(db);
+  try {
+    await setDoc(doc(db, 'settings', 'library'), next);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'settings/library');
+  }
 }
 
-export function createAdminByAdmin(input: {
+export async function createAdminByAdmin(input: {
   full_name: string;
   identifier: string;
-  email: string;
-  phone: string;
+  recovery_pin: string;
   password: string;
-}): void {
-  const db = loadDb();
-  requireAdminUser(db);
+}): Promise<void> {
+  await requireAdminUser();
 
-  if (
-    !input.full_name?.trim() ||
-    !input.identifier?.trim() ||
-    !input.email?.trim() ||
-    !input.phone?.trim() ||
-    !input.password ||
-    input.password.length < 8
-  ) {
-    throw new Error('Lengkapi seluruh data pustakawan baru (password minimal 8 karakter).');
+  const cleanName = input.full_name?.trim() || '';
+  const cleanId = input.identifier?.trim() || '';
+  const cleanPin = (input.recovery_pin || '').trim();
+
+  if (!cleanName || !cleanId || !input.password || input.password.length < 8) {
+    throw new Error('Lengkapi seluruh data pustakawan baru (kata sandi minimal 8 karakter).');
+  }
+  if (!isValidRecoveryPin(cleanPin)) {
+    throw new Error('Kode PIN Pemulihan wajib terdiri dari tepat 6 digit angka.');
   }
 
-  const cleanEmail = input.email.trim().toLowerCase();
-  const cleanId = input.identifier.trim();
-  if (db.users.some((u) => u.email.toLowerCase() === cleanEmail || u.identifier === cleanId)) {
-    throw new Error('Email atau NIP admin sudah terdaftar.');
+  const users = await fetchAllCollection<StoredUser>('users');
+  if (users.some((u) => u.identifier.toLowerCase() === cleanId.toLowerCase())) {
+    throw new Error('NIP / NIM admin sudah terdaftar.');
   }
 
-  db.users.push({
-    id: db.nextIds.user++,
+  const allocated = await allocateIds({ user: 1 });
+  const newId = allocated.user![0];
+
+  const newUser: StoredUser = {
+    id: newId,
     role: 'admin',
-    full_name: input.full_name.trim(),
+    full_name: cleanName,
     identifier: cleanId,
     faculty: 'Unit Perpustakaan Pusat',
     study_program: 'Pustakawan',
-    email: cleanEmail,
-    phone: input.phone.trim(),
-    password_hash: hashPasswordClient(input.password),
+    email: '',
+    phone: '',
+    password_hash: hashSecretClient(input.password),
+    recovery_pin_hash: hashSecretClient(cleanPin),
     is_active: 1,
     created_at: new Date().toISOString(),
-  });
+  };
 
-  saveDb(db);
+  try {
+    await setDoc(doc(db, 'users', String(newId)), newUser);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${newId}`);
+  }
 }
 
 export { formatDateTimeWibLocal };

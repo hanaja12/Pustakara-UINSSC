@@ -1,0 +1,396 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalInt(data, key) {
+      return !(key in data) || data[key] == null || data[key] is int;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+        'id', 'role', 'full_name', 'identifier', 'faculty', 'study_program',
+        'email', 'phone', 'password_hash', 'recovery_pin_hash', 'is_active', 'created_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'role', 'full_name', 'identifier', 'faculty', 'study_program',
+        'email', 'phone', 'password_hash', 'recovery_pin_hash', 'is_active', 'created_at', 'updated_at'
+      ])
+      && data.id is int && data.id > 0
+      && data.role in ['admin', 'mahasiswa', 'dosen']
+      && data.full_name is string && data.full_name.size() >= 1 && data.full_name.size() <= 120
+      && data.identifier is string && data.identifier.size() >= 1 && data.identifier.size() <= 40
+      && data.faculty is string && data.faculty.size() <= 160
+      && data.study_program is string && data.study_program.size() <= 160
+      && data.email is string && data.email.size() <= 160
+      && data.phone is string && data.phone.size() <= 40
+      && data.password_hash is string && data.password_hash.size() >= 10 && data.password_hash.size() <= 200
+      && data.recovery_pin_hash is string && data.recovery_pin_hash.size() <= 200
+      && data.is_active in [0, 1]
+      && data.created_at is string && data.created_at.size() <= 64
+      && isOptionalString(data, 'updated_at', 64);
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['id', 'name', 'subfields', 'description', 'created_at'])
+      && data.keys().hasOnly(['id', 'name', 'subfields', 'description', 'created_at'])
+      && data.id is int && data.id > 0
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.subfields is list && data.subfields.size() > 0 && data.subfields.size() <= 30
+      && data.subfields[0] is string
+      && data.description is string && data.description.size() <= 500
+      && data.created_at is string && data.created_at.size() <= 64;
+    }
+
+    function isValidStudyProgram(data) {
+      return data.keys().hasAll(['id', 'faculty', 'name', 'code', 'created_at'])
+      && data.keys().hasOnly(['id', 'faculty', 'name', 'code', 'created_at'])
+      && data.id is int && data.id > 0
+      && data.faculty is string && data.faculty.size() >= 1 && data.faculty.size() <= 160
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+      && data.code is string && data.code.size() >= 1 && data.code.size() <= 20
+      && data.created_at is string && data.created_at.size() <= 64;
+    }
+
+    function isValidBook(data) {
+      return data.keys().hasAll([
+        'id', 'book_code', 'isbn', 'title', 'author', 'publisher', 'publish_year',
+        'category_id', 'category_name', 'subfield', 'study_program', 'classification_no',
+        'shelf_location', 'total_stock', 'available_stock', 'cover_image', 'description',
+        'borrow_count', 'created_at', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'book_code', 'isbn', 'title', 'author', 'publisher', 'publish_year',
+        'category_id', 'category_name', 'subfield', 'study_program', 'classification_no',
+        'shelf_location', 'total_stock', 'available_stock', 'cover_image', 'description',
+        'borrow_count', 'created_at', 'updated_at'
+      ])
+      && data.id is int && data.id > 0
+      && data.book_code is string && data.book_code.size() >= 1 && data.book_code.size() <= 40
+      && data.isbn is string && data.isbn.size() >= 1 && data.isbn.size() <= 40
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 260
+      && data.author is string && data.author.size() >= 1 && data.author.size() <= 180
+      && data.publisher is string && data.publisher.size() >= 1 && data.publisher.size() <= 160
+      && data.publish_year is int && data.publish_year >= 1800 && data.publish_year <= 2100
+      && data.category_id is int && data.category_id > 0
+      && data.category_name is string && data.category_name.size() <= 120
+      && data.subfield is string && data.subfield.size() <= 120
+      && data.study_program is string && data.study_program.size() <= 160
+      && data.classification_no is string && data.classification_no.size() <= 60
+      && data.shelf_location is string && data.shelf_location.size() >= 1 && data.shelf_location.size() <= 60
+      && data.total_stock is int && data.total_stock >= 0 && data.total_stock <= 10000
+      && data.available_stock is int && data.available_stock >= 0 && data.available_stock <= data.total_stock
+      && data.cover_image is string && data.cover_image.size() <= 500
+      && data.description is string && data.description.size() <= 1500
+      && data.borrow_count is int && data.borrow_count >= 0
+      && data.created_at is string && data.created_at.size() <= 64
+      && data.updated_at is string && data.updated_at.size() <= 64;
+    }
+
+    function isValidLoanStatus(s) {
+      return s in [
+        'Menunggu', 'Disetujui', 'Ditolak', 'Siap Diambil',
+        'Sedang Dipinjam', 'Dikembalikan', 'Terlambat', 'Dibatalkan'
+      ];
+    }
+
+    function isValidLoan(data) {
+      return data.keys().hasAll([
+        'id', 'loan_code', 'user_id', 'status', 'requested_at',
+        'fine_amount', 'fine_status', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'loan_code', 'user_id', 'status', 'requested_at',
+        'approved_at', 'ready_at', 'borrowed_at', 'due_at', 'returned_at',
+        'fine_amount', 'fine_status', 'fine_paid_at', 'notes',
+        'rejection_reason', 'processed_by', 'updated_at'
+      ])
+      && data.id is int && data.id > 0
+      && data.loan_code is string && data.loan_code.size() >= 1 && data.loan_code.size() <= 40
+      && data.user_id is int && data.user_id > 0
+      && isValidLoanStatus(data.status)
+      && data.requested_at is string && data.requested_at.size() <= 64
+      && isOptionalString(data, 'approved_at', 64)
+      && isOptionalString(data, 'ready_at', 64)
+      && isOptionalString(data, 'borrowed_at', 64)
+      && isOptionalString(data, 'due_at', 64)
+      && isOptionalString(data, 'returned_at', 64)
+      && data.fine_amount is int && data.fine_amount >= 0
+      && data.fine_status in ['Tidak ada denda', 'Belum dibayar', 'Sudah dibayar']
+      && isOptionalString(data, 'fine_paid_at', 64)
+      && isOptionalString(data, 'notes', 500)
+      && isOptionalString(data, 'rejection_reason', 500)
+      && isOptionalInt(data, 'processed_by')
+      && data.updated_at is string && data.updated_at.size() <= 64;
+    }
+
+    function isValidLoanItem(data) {
+      return data.keys().hasAll([
+        'id', 'loan_id', 'book_id', 'book_code', 'isbn', 'title', 'author',
+        'shelf_location', 'cover_image', 'quantity', 'stock_deducted', 'status', 'fine_amount'
+      ])
+      && data.keys().hasOnly([
+        'id', 'loan_id', 'book_id', 'book_code', 'isbn', 'title', 'author',
+        'shelf_location', 'cover_image', 'quantity', 'stock_deducted', 'status', 'returned_at', 'fine_amount'
+      ])
+      && data.id is int && data.id > 0
+      && data.loan_id is int && data.loan_id > 0
+      && data.book_id is int && data.book_id > 0
+      && data.book_code is string && data.book_code.size() <= 40
+      && data.isbn is string && data.isbn.size() <= 40
+      && data.title is string && data.title.size() <= 260
+      && data.author is string && data.author.size() <= 180
+      && data.shelf_location is string && data.shelf_location.size() <= 60
+      && data.cover_image is string && data.cover_image.size() <= 500
+      && data.quantity is int && data.quantity >= 1 && data.quantity <= 10
+      && data.stock_deducted in [0, 1]
+      && isValidLoanStatus(data.status)
+      && isOptionalString(data, 'returned_at', 64)
+      && data.fine_amount is int && data.fine_amount >= 0;
+    }
+
+    function isValidLoanHistory(data) {
+      return data.keys().hasAll(['id', 'loan_id', 'actor_name', 'action', 'detail', 'created_at'])
+      && data.keys().hasOnly(['id', 'loan_id', 'actor_id', 'actor_name', 'action', 'old_value', 'new_value', 'detail', 'created_at'])
+      && data.id is int && data.id > 0
+      && data.loan_id is int && data.loan_id > 0
+      && isOptionalInt(data, 'actor_id')
+      && data.actor_name is string && data.actor_name.size() <= 120
+      && data.action is string && data.action.size() <= 100
+      && isOptionalString(data, 'old_value', 200)
+      && isOptionalString(data, 'new_value', 200)
+      && data.detail is string && data.detail.size() <= 600
+      && data.created_at is string && data.created_at.size() <= 64;
+    }
+
+    function isValidBorrowerChange(data) {
+      return data.keys().hasAll([
+        'id', 'loan_id', 'from_user_id', 'to_user_id', 'initiated_by_admin_id',
+        'status', 'reason', 'created_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'loan_id', 'from_user_id', 'to_user_id', 'initiated_by_admin_id',
+        'status', 'reason', 'created_at', 'resolved_at'
+      ])
+      && data.id is int && data.id > 0
+      && data.loan_id is int && data.loan_id > 0
+      && data.from_user_id is int && data.from_user_id > 0
+      && data.to_user_id is int && data.to_user_id > 0
+      && data.initiated_by_admin_id is int && data.initiated_by_admin_id > 0
+      && data.status in ['Menunggu Konfirmasi', 'Dikonfirmasi', 'Ditolak', 'Dibatalkan']
+      && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500
+      && data.created_at is string && data.created_at.size() <= 64
+      && isOptionalString(data, 'resolved_at', 64);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+        'id', 'user_id', 'type', 'title', 'message', 'borrower_name', 'book_title',
+        'due_date_str', 'due_time_str', 'remaining_info', 'fine_info', 'is_read', 'created_at'
+      ])
+      && data.keys().hasOnly([
+        'id', 'user_id', 'loan_id', 'type', 'dedup_key', 'title', 'message', 'borrower_name',
+        'book_title', 'due_date_str', 'due_time_str', 'remaining_info', 'fine_info', 'is_read', 'created_at'
+      ])
+      && data.id is int && data.id > 0
+      && data.user_id is int && data.user_id > 0
+      && isOptionalInt(data, 'loan_id')
+      && data.type in ['H-2', 'H-1', 'Hari H', 'Terlambat', 'Status', 'Ganti Peminjam']
+      && isOptionalString(data, 'dedup_key', 160)
+      && data.title is string && data.title.size() <= 200
+      && data.message is string && data.message.size() <= 1000
+      && data.borrower_name is string && data.borrower_name.size() <= 120
+      && data.book_title is string && data.book_title.size() <= 600
+      && data.due_date_str is string && data.due_date_str.size() <= 80
+      && data.due_time_str is string && data.due_time_str.size() <= 40
+      && data.remaining_info is string && data.remaining_info.size() <= 160
+      && data.fine_info is string && data.fine_info.size() <= 160
+      && data.is_read in [0, 1]
+      && data.created_at is string && data.created_at.size() <= 64;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll([
+        'hours', 'max_books_per_user', 'loan_duration_days',
+        'fine_per_book_per_day', 'return_cutoff_time', 'updated_at'
+      ])
+      && data.keys().hasOnly([
+        'hours', 'max_books_per_user', 'loan_duration_days',
+        'fine_per_book_per_day', 'return_cutoff_time', 'official_logo_data_url',
+        'simulation_open_mode', 'updated_at'
+      ])
+      && data.hours is list && data.hours.size() == 7
+      && data.max_books_per_user is int && data.max_books_per_user >= 1 && data.max_books_per_user <= 20
+      && data.loan_duration_days is int && data.loan_duration_days >= 1 && data.loan_duration_days <= 60
+      && data.fine_per_book_per_day is int && data.fine_per_book_per_day >= 0 && data.fine_per_book_per_day <= 100000
+      && data.return_cutoff_time is string && data.return_cutoff_time.size() <= 10
+      && (!('official_logo_data_url' in data) || data.official_logo_data_url == null || (data.official_logo_data_url is string && data.official_logo_data_url.size() <= 1000000))
+      && (!('simulation_open_mode' in data) || data.simulation_open_mode is bool)
+      && data.updated_at is string && data.updated_at.size() <= 64;
+    }
+
+    // Startup connectivity check document
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Application accounts (custom NIP/NIM + hashed password + hashed 6-digit recovery PIN)
+    // NOTE: Review and harden with Firebase Auth / server-side verification before broad public rollout.
+    match /users/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if true;
+      allow create: if isValidId(userId) && isValidUser(incoming());
+      allow update: if isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().id == existing().id
+        && incoming().role == existing().role
+        && incoming().identifier == existing().identifier
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'full_name', 'faculty', 'study_program', 'phone', 'password_hash', 'recovery_pin_hash', 'updated_at', 'is_active'
+        ]);
+      allow delete: if false;
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isValidId(categoryId) && isValidCategory(incoming());
+      allow update: if isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().id == existing().id
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'subfields', 'description']);
+      allow delete: if isValidId(categoryId);
+    }
+
+    match /study_programs/{programId} {
+      allow get: if isValidId(programId);
+      allow list: if true;
+      allow create: if isValidId(programId) && isValidStudyProgram(incoming());
+      allow update: if isValidId(programId)
+        && isValidStudyProgram(incoming())
+        && incoming().id == existing().id
+        && incoming().created_at == existing().created_at;
+      allow delete: if isValidId(programId);
+    }
+
+    match /books/{bookId} {
+      allow get: if isValidId(bookId);
+      allow list: if true;
+      allow create: if isValidId(bookId) && isValidBook(incoming());
+      allow update: if isValidId(bookId)
+        && isValidBook(incoming())
+        && incoming().id == existing().id
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'book_code', 'isbn', 'title', 'author', 'publisher', 'publish_year',
+          'category_id', 'category_name', 'subfield', 'study_program', 'classification_no',
+          'shelf_location', 'total_stock', 'available_stock', 'cover_image', 'description',
+          'borrow_count', 'updated_at'
+        ]);
+      allow delete: if isValidId(bookId);
+    }
+
+    match /loans/{loanId} {
+      allow get: if isValidId(loanId);
+      allow list: if true;
+      allow create: if isValidId(loanId) && isValidLoan(incoming());
+      allow update: if isValidId(loanId)
+        && isValidLoan(incoming())
+        && incoming().id == existing().id
+        && incoming().loan_code == existing().loan_code
+        && incoming().requested_at == existing().requested_at
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'user_id', 'status', 'approved_at', 'ready_at', 'borrowed_at', 'due_at',
+          'returned_at', 'fine_amount', 'fine_status', 'fine_paid_at', 'notes',
+          'rejection_reason', 'processed_by', 'updated_at'
+        ]);
+      allow delete: if false;
+    }
+
+    match /loan_items/{itemId} {
+      allow get: if isValidId(itemId);
+      allow list: if true;
+      allow create: if isValidId(itemId) && isValidLoanItem(incoming());
+      allow update: if isValidId(itemId)
+        && isValidLoanItem(incoming())
+        && incoming().id == existing().id
+        && incoming().loan_id == existing().loan_id
+        && incoming().book_id == existing().book_id
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'stock_deducted', 'returned_at', 'fine_amount'
+        ]);
+      allow delete: if false;
+    }
+
+    match /loan_history/{historyId} {
+      allow get: if isValidId(historyId);
+      allow list: if true;
+      allow create: if isValidId(historyId) && isValidLoanHistory(incoming());
+      allow update, delete: if false;
+    }
+
+    match /borrower_changes/{changeId} {
+      allow get: if isValidId(changeId);
+      allow list: if true;
+      allow create: if isValidId(changeId) && isValidBorrowerChange(incoming());
+      allow update: if isValidId(changeId)
+        && isValidBorrowerChange(incoming())
+        && incoming().id == existing().id
+        && incoming().loan_id == existing().loan_id
+        && incoming().from_user_id == existing().from_user_id
+        && incoming().to_user_id == existing().to_user_id
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolved_at']);
+      allow delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId);
+      allow list: if true;
+      allow create: if isValidId(notificationId) && isValidNotification(incoming());
+      allow update: if isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().id == existing().id
+        && incoming().user_id == existing().user_id
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly(['is_read']);
+      allow delete: if false;
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if false;
+      allow create, update: if settingId == 'library' && isValidSettings(incoming());
+      allow delete: if false;
+    }
+
+    match /meta/{metaId} {
+      allow get: if isValidId(metaId);
+      allow list: if false;
+      allow create, update: if metaId in ['counters', 'seed'] && incoming().keys().size() <= 15;
+      allow delete: if false;
+    }
+  }
+}

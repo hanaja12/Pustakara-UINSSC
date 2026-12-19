@@ -1,0 +1,264 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Akun pengguna PUSTAKARA UINSSC (admin, mahasiswa, dosen) dengan NIP/NIM, hash password, dan hash PIN pemulihan 6 digit.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer", "description": "ID numerik berurutan pengguna." },
+        "role": { "type": "string", "enum": ["admin", "mahasiswa", "dosen"] },
+        "full_name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "identifier": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9._\\-/ ]+$" },
+        "faculty": { "type": "string", "maxLength": 160 },
+        "study_program": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "password_hash": { "type": "string", "minLength": 10, "maxLength": 200 },
+        "recovery_pin_hash": { "type": "string", "maxLength": 200 },
+        "is_active": { "type": "integer", "enum": [0, 1] },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "role", "full_name", "identifier", "faculty", "study_program", "email", "phone", "password_hash", "recovery_pin_hash", "is_active", "created_at"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Kategori keilmuan koleksi perpustakaan.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "subfields": { "type": "array", "description": "Daftar sub-bidang (maks 30)." },
+        "description": { "type": "string", "maxLength": 500 },
+        "created_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "subfields", "description", "created_at"]
+    },
+    "StudyProgram": {
+      "title": "StudyProgram",
+      "description": "Daftar fakultas dan program studi UINSSC.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "faculty": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "created_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "faculty", "name", "code", "created_at"]
+    },
+    "Book": {
+      "title": "Book",
+      "description": "Koleksi buku akademik perpustakaan.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "book_code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "isbn": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "author": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "publisher": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "publish_year": { "type": "integer" },
+        "category_id": { "type": "integer" },
+        "category_name": { "type": "string", "maxLength": 120 },
+        "subfield": { "type": "string", "maxLength": 120 },
+        "study_program": { "type": "string", "maxLength": 160 },
+        "classification_no": { "type": "string", "maxLength": 60 },
+        "shelf_location": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "total_stock": { "type": "integer" },
+        "available_stock": { "type": "integer" },
+        "cover_image": { "type": "string", "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "borrow_count": { "type": "integer" },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "book_code", "isbn", "title", "author", "publisher", "publish_year", "category_id", "category_name", "subfield", "study_program", "classification_no", "shelf_location", "total_stock", "available_stock", "cover_image", "description", "borrow_count", "created_at", "updated_at"]
+    },
+    "Loan": {
+      "title": "Loan",
+      "description": "Header transaksi peminjaman buku.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "loan_code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "user_id": { "type": "integer" },
+        "status": { "type": "string", "enum": ["Menunggu", "Disetujui", "Ditolak", "Siap Diambil", "Sedang Dipinjam", "Dikembalikan", "Terlambat", "Dibatalkan"] },
+        "requested_at": { "type": "string", "maxLength": 64 },
+        "approved_at": { "type": "string" },
+        "ready_at": { "type": "string" },
+        "borrowed_at": { "type": "string" },
+        "due_at": { "type": "string" },
+        "returned_at": { "type": "string" },
+        "fine_amount": { "type": "integer" },
+        "fine_status": { "type": "string", "enum": ["Tidak ada denda", "Belum dibayar", "Sudah dibayar"] },
+        "fine_paid_at": { "type": "string" },
+        "notes": { "type": "string" },
+        "rejection_reason": { "type": "string" },
+        "processed_by": { "type": "integer" },
+        "updated_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "loan_code", "user_id", "status", "requested_at", "fine_amount", "fine_status", "updated_at"]
+    },
+    "LoanItem": {
+      "title": "LoanItem",
+      "description": "Rincian buku dalam satu transaksi peminjaman.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "loan_id": { "type": "integer" },
+        "book_id": { "type": "integer" },
+        "book_code": { "type": "string", "maxLength": 40 },
+        "isbn": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 260 },
+        "author": { "type": "string", "maxLength": 180 },
+        "shelf_location": { "type": "string", "maxLength": 60 },
+        "cover_image": { "type": "string", "maxLength": 500 },
+        "quantity": { "type": "integer" },
+        "stock_deducted": { "type": "integer", "enum": [0, 1] },
+        "status": { "type": "string", "enum": ["Menunggu", "Disetujui", "Ditolak", "Siap Diambil", "Sedang Dipinjam", "Dikembalikan", "Terlambat", "Dibatalkan"] },
+        "returned_at": { "type": "string" },
+        "fine_amount": { "type": "integer" }
+      },
+      "required": ["id", "loan_id", "book_id", "book_code", "isbn", "title", "author", "shelf_location", "cover_image", "quantity", "stock_deducted", "status", "fine_amount"]
+    },
+    "LoanHistory": {
+      "title": "LoanHistory",
+      "description": "Log audit perubahan status transaksi peminjaman.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "loan_id": { "type": "integer" },
+        "actor_id": { "type": "integer" },
+        "actor_name": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 100 },
+        "old_value": { "type": "string" },
+        "new_value": { "type": "string" },
+        "detail": { "type": "string", "maxLength": 600 },
+        "created_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "loan_id", "actor_name", "action", "detail", "created_at"]
+    },
+    "BorrowerChange": {
+      "title": "BorrowerChange",
+      "description": "Usulan pengalihan peminjam oleh admin sebelum buku diserahkan.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "loan_id": { "type": "integer" },
+        "from_user_id": { "type": "integer" },
+        "to_user_id": { "type": "integer" },
+        "initiated_by_admin_id": { "type": "integer" },
+        "status": { "type": "string", "enum": ["Menunggu Konfirmasi", "Dikonfirmasi", "Ditolak", "Dibatalkan"] },
+        "reason": { "type": "string", "maxLength": 500 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "resolved_at": { "type": "string" }
+      },
+      "required": ["id", "loan_id", "from_user_id", "to_user_id", "initiated_by_admin_id", "status", "reason", "created_at"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Notifikasi otomatis pengingat H-2, H-1, Hari H, keterlambatan, dan status peminjaman.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer" },
+        "user_id": { "type": "integer" },
+        "loan_id": { "type": "integer" },
+        "type": { "type": "string", "enum": ["H-2", "H-1", "Hari H", "Terlambat", "Status", "Ganti Peminjam"] },
+        "dedup_key": { "type": "string" },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "borrower_name": { "type": "string", "maxLength": 120 },
+        "book_title": { "type": "string", "maxLength": 600 },
+        "due_date_str": { "type": "string", "maxLength": 80 },
+        "due_time_str": { "type": "string", "maxLength": 40 },
+        "remaining_info": { "type": "string", "maxLength": 160 },
+        "fine_info": { "type": "string", "maxLength": 160 },
+        "is_read": { "type": "integer", "enum": [0, 1] },
+        "created_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "user_id", "type", "title", "message", "borrower_name", "book_title", "due_date_str", "due_time_str", "remaining_info", "fine_info", "is_read", "created_at"]
+    },
+    "LibrarySettings": {
+      "title": "LibrarySettings",
+      "description": "Pengaturan jam operasional, kuota, denda, logo resmi, dan mode simulasi jam buka.",
+      "type": "object",
+      "properties": {
+        "hours": { "type": "array", "description": "Konfigurasi operasional 7 hari." },
+        "max_books_per_user": { "type": "integer" },
+        "loan_duration_days": { "type": "integer" },
+        "fine_per_book_per_day": { "type": "integer" },
+        "return_cutoff_time": { "type": "string", "maxLength": 10 },
+        "official_logo_data_url": { "type": "string" },
+        "simulation_open_mode": { "type": "boolean" },
+        "updated_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["hours", "max_books_per_user", "loan_duration_days", "fine_per_book_per_day", "return_cutoff_time", "updated_at"]
+    },
+    "Meta": {
+      "title": "Meta",
+      "description": "Metadata sistem untuk counter ID berurutan dan penanda seed awal.",
+      "type": "object",
+      "properties": {
+        "user": { "type": "integer" },
+        "category": { "type": "integer" },
+        "study_program": { "type": "integer" },
+        "book": { "type": "integer" },
+        "loan": { "type": "integer" },
+        "loan_item": { "type": "integer" },
+        "borrower_change": { "type": "integer" },
+        "notification": { "type": "integer" },
+        "history": { "type": "integer" },
+        "seeded": { "type": "boolean" },
+        "seed_version": { "type": "integer" },
+        "seeded_at": { "type": "string", "maxLength": 64 }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Menyimpan data akun admin, mahasiswa, dan dosen secara permanen."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Menyimpan 8+ kategori keilmuan perpustakaan."
+    },
+    "/study_programs/{programId}": {
+      "schema": { "$ref": "#/entities/StudyProgram" },
+      "description": "Menyimpan daftar fakultas dan program studi UINSSC."
+    },
+    "/books/{bookId}": {
+      "schema": { "$ref": "#/entities/Book" },
+      "description": "Menyimpan katalog buku akademik Indonesia dan jumlah stok."
+    },
+    "/loans/{loanId}": {
+      "schema": { "$ref": "#/entities/Loan" },
+      "description": "Menyimpan header transaksi peminjaman."
+    },
+    "/loan_items/{itemId}": {
+      "schema": { "$ref": "#/entities/LoanItem" },
+      "description": "Menyimpan item buku pada setiap transaksi peminjaman."
+    },
+    "/loan_history/{historyId}": {
+      "schema": { "$ref": "#/entities/LoanHistory" },
+      "description": "Menyimpan log riwayat perubahan status peminjaman."
+    },
+    "/borrower_changes/{changeId}": {
+      "schema": { "$ref": "#/entities/BorrowerChange" },
+      "description": "Menyimpan permintaan pengalihan peminjam."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Menyimpan notifikasi pengingat otomatis H-2, H-1, Hari H, dan keterlambatan."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/LibrarySettings" },
+      "description": "Menyimpan pengaturan operasional perpustakaan (dokumen tunggal: library)."
+    },
+    "/meta/{metaId}": {
+      "schema": { "$ref": "#/entities/Meta" },
+      "description": "Menyimpan counter ID berurutan dan penanda seed database (counters, seed)."
+    }
+  }
+}

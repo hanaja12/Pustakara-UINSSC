@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Lock, ShieldCheck, UserPlus, X } from 'lucide-react';
+import { ArrowLeft, KeyRound, Lock, ShieldCheck, UserPlus, X } from 'lucide-react';
 import {
   claimAdmin,
   getAdminStatus,
   loginUser,
   registerMember,
+  resetPasswordWithPin,
 } from '../lib/localStore.ts';
 import type { StudyProgramItem, UserProfile } from '../types.ts';
 import { UniversityLogo } from './UniversityLogo.tsx';
@@ -30,11 +31,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 }) => {
   const [tab, setTab] = useState<AuthModalTab>(initialTab);
   const [loginPortal, setLoginPortal] = useState<'member' | 'admin'>('member');
+  const [resetMode, setResetMode] = useState(false);
   const [adminStatus, setAdminStatus] = useState<{
     adminClaimed: boolean;
     envPasscodeConfigured: boolean;
   }>({ adminClaimed: true, envPasscodeConfigured: false });
+  const [loadingAdminStatus, setLoadingAdminStatus] = useState(false);
 
+  // Login fields
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
 
@@ -43,13 +47,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [identifier, setIdentifier] = useState('');
   const [faculty, setFaculty] = useState('');
   const [studyProgram, setStudyProgram] = useState('');
-  const [email, setEmail] = useState('');
-  const [phone, setPhone] = useState('');
+  const [recoveryPin, setRecoveryPin] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
+  // Reset password fields
+  const [resetIdentifier, setResetIdentifier] = useState('');
+  const [resetPin, setResetPin] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const faculties = useMemo(
     () => Array.from(new Set(studyPrograms.map((sp) => sp.faculty))),
@@ -63,12 +73,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   useEffect(() => {
     setTab(initialTab);
+    setResetMode(false);
     setError(null);
+    setSuccessMsg(null);
   }, [initialTab, open]);
 
   useEffect(() => {
     if (!open) return;
-    setAdminStatus(getAdminStatus());
+    let active = true;
+    setLoadingAdminStatus(true);
+    getAdminStatus()
+      .then((status) => {
+        if (active) setAdminStatus(status);
+      })
+      .catch(() => {
+        if (active) setAdminStatus({ adminClaimed: true, envPasscodeConfigured: false });
+      })
+      .finally(() => {
+        if (active) setLoadingAdminStatus(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [open]);
 
   useEffect(() => {
@@ -88,15 +114,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const showAdminFirstRunClaim =
     tab === 'login' &&
     loginPortal === 'admin' &&
+    !resetMode &&
+    !loadingAdminStatus &&
     !adminStatus.adminClaimed &&
     !adminStatus.envPasscodeConfigured;
+
+  function sanitizePinInput(raw: string): string {
+    return raw.replace(/\D/g, '').slice(0, 6);
+  }
 
   async function handleLoginSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setSuccessMsg(null);
     setLoading(true);
     try {
-      const loggedInUser = loginUser({
+      const loggedInUser = await loginUser({
         account,
         password,
         expected_portal: loginPortal,
@@ -112,13 +145,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   async function handleAdminClaimSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setSuccessMsg(null);
     setLoading(true);
     try {
-      const adminUser = claimAdmin({
+      const adminUser = await claimAdmin({
         full_name: fullName,
         identifier,
-        email,
-        phone,
+        recovery_pin: recoveryPin,
         password: regPassword,
         confirm_password: confirmPassword,
       });
@@ -133,21 +166,52 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   async function handleRegisterSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setSuccessMsg(null);
     setLoading(true);
     const role = tab === 'register_mahasiswa' ? 'mahasiswa' : 'dosen';
     try {
-      const memberUser = registerMember({
+      const memberUser = await registerMember({
         role,
         full_name: fullName,
         identifier,
         faculty,
         study_program: studyProgram,
+        recovery_pin: recoveryPin,
         password: regPassword,
         confirm_password: confirmPassword,
       });
       onSuccess(memberUser);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mendaftar.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleResetPasswordSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSuccessMsg(null);
+    setLoading(true);
+    try {
+      await resetPasswordWithPin({
+        identifier: resetIdentifier,
+        recovery_pin: resetPin,
+        new_password: resetNewPassword,
+        confirm_password: resetConfirmPassword,
+        expected_portal: loginPortal,
+      });
+      setAccount(resetIdentifier.trim());
+      setPassword('');
+      setResetPin('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setResetMode(false);
+      setSuccessMsg(
+        'Kata sandi berhasil diperbarui. Silakan masuk menggunakan kata sandi baru Anda.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengatur ulang kata sandi.');
     } finally {
       setLoading(false);
     }
@@ -191,7 +255,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="button"
               onClick={() => {
                 setTab('login');
+                setResetMode(false);
                 setError(null);
+                setSuccessMsg(null);
               }}
               className={`border-b-2 px-3 py-2.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                 tab === 'login'
@@ -205,7 +271,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="button"
               onClick={() => {
                 setTab('register_mahasiswa');
+                setResetMode(false);
                 setError(null);
+                setSuccessMsg(null);
               }}
               className={`border-b-2 px-3 py-2.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                 tab === 'register_mahasiswa'
@@ -219,7 +287,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               type="button"
               onClick={() => {
                 setTab('register_dosen');
+                setResetMode(false);
                 setError(null);
+                setSuccessMsg(null);
               }}
               className={`border-b-2 px-3 py-2.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                 tab === 'register_dosen'
@@ -238,6 +308,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               {error}
             </div>
           )}
+          {successMsg && (
+            <div className="mb-4 rounded-lg border border-[#0D5C3B]/30 bg-[#EBF4EF] px-4 py-3 text-xs font-medium text-[#082E1F]">
+              {successMsg}
+            </div>
+          )}
 
           {tab === 'login' && (
             <div>
@@ -246,7 +321,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   onClick={() => {
                     setLoginPortal('member');
+                    setResetMode(false);
                     setError(null);
+                    setSuccessMsg(null);
                   }}
                   className={`flex-1 rounded-md px-3 py-2 text-xs font-semibold transition-colors ${
                     loginPortal === 'member'
@@ -260,7 +337,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   onClick={() => {
                     setLoginPortal('admin');
+                    setResetMode(false);
                     setError(null);
+                    setSuccessMsg(null);
                   }}
                   className={`flex-1 rounded-md px-3 py-2 text-xs font-semibold transition-colors ${
                     loginPortal === 'admin'
@@ -272,7 +351,110 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </button>
               </div>
 
-              {showAdminFirstRunClaim ? (
+              {resetMode ? (
+                <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
+                  <div className="rounded-lg border border-[#0D5C3B]/20 bg-[#F4F8F5] p-3.5 text-xs text-[#2D4A3A]">
+                    <div className="flex items-center gap-2 font-semibold text-[#082E1F]">
+                      <KeyRound className="h-4 w-4 text-[#0D5C3B]" />
+                      <span>
+                        Atur Ulang Kata Sandi{' '}
+                        {loginPortal === 'admin' ? 'Admin / Pustakawan' : 'Mahasiswa / Dosen'}
+                      </span>
+                    </div>
+                    <p className="mt-1 leading-relaxed">
+                      Masukkan {loginPortal === 'admin' ? 'NIP / NIM' : 'NIM atau NIP/NIDN'} dan
+                      Kode PIN Pemulihan (6 digit) yang Anda buat saat pendaftaran/aktivasi akun.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <label className="mb-1 block text-xs font-medium text-[#082E1F]">
+                        {loginPortal === 'admin' ? 'NIP / NIM' : 'NIM atau NIP/NIDN'}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={resetIdentifier}
+                        onChange={(e) => setResetIdentifier(e.target.value)}
+                        placeholder={
+                          loginPortal === 'admin'
+                            ? 'Contoh: 197804122005011002 atau 2308104001'
+                            : 'Contoh: 2308104001 atau 198506152015032001'
+                        }
+                        className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm font-mono text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="mb-1 block text-xs font-medium text-[#082E1F]">
+                        Kode PIN Pemulihan (6 digit)
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        inputMode="numeric"
+                        pattern="\d{6}"
+                        maxLength={6}
+                        value={resetPin}
+                        onChange={(e) => setResetPin(sanitizePinInput(e.target.value))}
+                        placeholder="6 digit angka"
+                        className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm font-mono tracking-[0.25em] text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#082E1F]">
+                        Kata Sandi Baru (min. {loginPortal === 'admin' ? '8' : '6'} karakter)
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={loginPortal === 'admin' ? 8 : 6}
+                        value={resetNewPassword}
+                        onChange={(e) => setResetNewPassword(e.target.value)}
+                        className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#082E1F]">
+                        Konfirmasi Kata Sandi Baru
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={loginPortal === 'admin' ? 8 : 6}
+                        value={resetConfirmPassword}
+                        onChange={(e) => setResetConfirmPassword(e.target.value)}
+                        className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetMode(false);
+                        setError(null);
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#D8D0C0] bg-white px-4 py-2.5 text-xs font-semibold text-[#082E1F] hover:bg-[#FAF8F3]"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      <span>Kembali</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#0D5C3B] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#082E1F] disabled:opacity-60"
+                    >
+                      <KeyRound className="h-4 w-4" />
+                      <span>{loading ? 'Menyimpan...' : 'Simpan Kata Sandi Baru'}</span>
+                    </button>
+                  </div>
+                </form>
+              ) : showAdminFirstRunClaim ? (
                 <form onSubmit={handleAdminClaimSubmit} className="space-y-4">
                   <div className="rounded-lg border border-[#C59B27]/40 bg-[#F9F3E1] p-3.5 text-xs text-[#6B500B]">
                     <div className="flex items-center gap-2 font-semibold text-[#082E1F]">
@@ -299,43 +481,33 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
                       />
                     </div>
-                    <div>
+                    <div className="sm:col-span-2">
                       <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                        NIP / ID Pegawai
+                        NIP / NIM
                       </label>
                       <input
                         type="text"
                         required
                         value={identifier}
                         onChange={(e) => setIdentifier(e.target.value)}
-                        placeholder="197804122005011002"
+                        placeholder="Contoh: 197804122005011002 atau 2308104001"
                         className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm font-mono text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                        Nomor HP
-                      </label>
-                      <input
-                        type="tel"
-                        required
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        placeholder="081234567890"
-                        className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
                       />
                     </div>
                     <div className="sm:col-span-2">
                       <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                        Email Resmi Pustakawan
+                        Kode PIN Pemulihan (6 digit)
                       </label>
                       <input
-                        type="email"
+                        type="password"
                         required
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder="pustakawan@uinssc.ac.id"
-                        className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
+                        inputMode="numeric"
+                        pattern="\d{6}"
+                        maxLength={6}
+                        value={recoveryPin}
+                        onChange={(e) => setRecoveryPin(sanitizePinInput(e.target.value))}
+                        placeholder="Contoh: 123456 (simpan untuk reset kata sandi)"
+                        className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm font-mono text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
                       />
                     </div>
                     <div>
@@ -379,9 +551,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <form onSubmit={handleLoginSubmit} className="space-y-4">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                      {loginPortal === 'admin'
-                        ? 'Email Resmi atau NIP Admin'
-                        : 'NIM atau NIP/NIDN'}
+                      {loginPortal === 'admin' ? 'NIP / NIM' : 'NIM atau NIP/NIDN'}
                     </label>
                     <input
                       type="text"
@@ -390,16 +560,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       onChange={(e) => setAccount(e.target.value)}
                       placeholder={
                         loginPortal === 'admin'
-                          ? 'pustakawan@uinssc.ac.id'
+                          ? 'Contoh: 197804122005011002 atau 2308104001'
                           : 'Contoh: 2308104001 atau 198506152015032001'
                       }
-                      className="w-full rounded-lg border border-[#D8D0C0] px-3.5 py-2.5 text-sm text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
+                      className="w-full rounded-lg border border-[#D8D0C0] px-3.5 py-2.5 text-sm font-mono text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-[#082E1F]">
-                      Password
-                    </label>
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="block text-xs font-medium text-[#082E1F]">Password</label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetIdentifier(account);
+                          setResetPin('');
+                          setResetNewPassword('');
+                          setResetConfirmPassword('');
+                          setError(null);
+                          setSuccessMsg(null);
+                          setResetMode(true);
+                        }}
+                        className="text-xs font-semibold text-[#0D5C3B] hover:text-[#082E1F] hover:underline"
+                      >
+                        Lupa Kata Sandi?
+                      </button>
+                    </div>
                     <input
                       type="password"
                       required
@@ -412,8 +597,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
                   {loginPortal === 'admin' ? (
                     <p className="text-xs text-[#57685F]">
-                      Akun Admin/Pustakawan dikelola khusus oleh pengelola utama dan tidak dapat
-                      didaftarkan melalui formulir umum.
+                      Gunakan NIP / NIM dan kata sandi Admin/Pustakawan. Akun admin dikelola khusus
+                      oleh pengelola utama dan tidak dapat didaftarkan melalui formulir umum.
                     </p>
                   ) : (
                     <p className="text-xs text-[#57685F]">
@@ -506,6 +691,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       </option>
                     ))}
                   </select>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs font-medium text-[#082E1F]">
+                    Kode PIN Pemulihan (6 digit)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    inputMode="numeric"
+                    pattern="\d{6}"
+                    maxLength={6}
+                    value={recoveryPin}
+                    onChange={(e) => setRecoveryPin(sanitizePinInput(e.target.value))}
+                    placeholder="Contoh: 123456"
+                    className="w-full rounded-lg border border-[#D8D0C0] px-3 py-2 text-sm font-mono text-[#082E1F] focus:border-[#0D5C3B] focus:outline-none"
+                  />
+                  <p className="mt-1 text-[11px] text-[#57685F]">
+                    Simpan 6 digit PIN ini untuk mengatur ulang kata sandi jika lupa.
+                  </p>
                 </div>
 
                 <div>

@@ -196,18 +196,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [newAdminForm, setNewAdminForm] = useState({
     full_name: '',
     identifier: '',
-    email: '',
-    phone: '',
+    recovery_pin: '',
     password: '',
   });
 
   const loadAdminAll = useCallback(async () => {
     try {
-      setStats(getAdminDashboard());
-      setLoans(getAdminLoans());
-      setMembers(getAdminMembers());
-      setNotifications(getAdminNotifications());
-      setReports(getAdminReports());
+      const statsData = await getAdminDashboard();
+      const [loansData, membersData, notifsData, reportsData] = await Promise.all([
+        getAdminLoans(),
+        getAdminMembers(),
+        getAdminNotifications(),
+        getAdminReports(),
+      ]);
+      setStats(statsData);
+      setLoans(loansData);
+      setMembers(membersData);
+      setNotifications(notifsData);
+      setReports(reportsData);
     } catch (err) {
       console.error(err);
     }
@@ -308,10 +314,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setFeedback(null);
     try {
       if (editingBook) {
-        updateBookByAdmin(editingBook.id, bookForm);
+        await updateBookByAdmin(editingBook.id, bookForm);
         setFeedback({ type: 'ok', text: 'Data buku berhasil diperbarui.' });
       } else {
-        createBookByAdmin(bookForm);
+        await createBookByAdmin(bookForm);
         setFeedback({ type: 'ok', text: 'Buku baru berhasil ditambahkan ke katalog.' });
       }
       setBookModalOpen(false);
@@ -327,7 +333,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   async function handleDeleteBook(book: BookItem) {
     setFeedback(null);
     try {
-      deleteBookByAdmin(book.id);
+      await deleteBookByAdmin(book.id);
       setFeedback({ type: 'ok', text: `Buku "${book.title}" dihapus.` });
       await Promise.all([onRefreshGlobal(), loadAdminAll()]);
     } catch (err) {
@@ -345,7 +351,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   ) {
     setFeedback(null);
     try {
-      updateLoanStatusByAdmin(loanId, status, rejection_reason);
+      await updateLoanStatusByAdmin(loanId, status, rejection_reason);
       setRejectLoanTarget(null);
       setRejectReason('');
       setFeedback({ type: 'ok', text: `Status peminjaman diubah menjadi "${status}".` });
@@ -361,7 +367,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   async function handleConfirmFine(loanId: number) {
     setFeedback(null);
     try {
-      confirmFineByAdmin(loanId);
+      await confirmFineByAdmin(loanId);
       setFeedback({ type: 'ok', text: 'Pembayaran denda berhasil dikonfirmasi.' });
       await loadAdminAll();
     } catch (err) {
@@ -377,7 +383,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!changeBorrowerLoan) return;
     setFeedback(null);
     try {
-      requestBorrowerChangeByAdmin(
+      await requestBorrowerChangeByAdmin(
         changeBorrowerLoan.id,
         replacementUserId,
         replacementReason
@@ -405,7 +411,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
     try {
-      saveCategoryByAdmin({
+      await saveCategoryByAdmin({
         id: catForm.id > 0 ? catForm.id : undefined,
         name: catForm.name,
         subfields,
@@ -424,7 +430,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   async function handleDeleteCategory(id: number) {
     try {
-      deleteCategoryByAdmin(id);
+      await deleteCategoryByAdmin(id);
       setFeedback({ type: 'ok', text: 'Kategori dihapus.' });
       await Promise.all([onRefreshGlobal(), loadAdminAll()]);
     } catch (err) {
@@ -438,7 +444,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   async function handleAddProdi(e: React.FormEvent) {
     e.preventDefault();
     try {
-      addStudyProgramByAdmin(prodiForm);
+      await addStudyProgramByAdmin(prodiForm);
       setProdiForm({ ...prodiForm, name: '', code: '' });
       setFeedback({ type: 'ok', text: 'Program studi berhasil ditambahkan.' });
       await onRefreshGlobal();
@@ -452,7 +458,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   async function handleDeleteProdi(id: number) {
     try {
-      deleteStudyProgramByAdmin(id);
+      await deleteStudyProgramByAdmin(id);
       await onRefreshGlobal();
     } catch (err) {
       setFeedback({
@@ -466,7 +472,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.preventDefault();
     setFeedback(null);
     try {
-      updateSettingsByAdmin({
+      await updateSettingsByAdmin({
         hours: hoursDraft,
         max_books_per_user: maxBooksDraft,
         loan_duration_days: durationDraft,
@@ -487,8 +493,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   function handleLogoFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 1_400_000) {
-      setFeedback({ type: 'err', text: 'Ukuran file logo maksimal 1,4 MB.' });
+    if (file.size > 700_000) {
+      setFeedback({ type: 'err', text: 'Ukuran file logo maksimal 700 KB.' });
       return;
     }
     const reader = new FileReader();
@@ -504,8 +510,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.preventDefault();
     setFeedback(null);
     try {
-      createAdminByAdmin(newAdminForm);
-      setNewAdminForm({ full_name: '', identifier: '', email: '', phone: '', password: '' });
+      await createAdminByAdmin(newAdminForm);
+      setNewAdminForm({ full_name: '', identifier: '', recovery_pin: '', password: '' });
       setFeedback({ type: 'ok', text: 'Akun Pustakawan / Admin baru berhasil dibuat.' });
     } catch (err) {
       setFeedback({
@@ -1604,7 +1610,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      triggerAdminNotificationSync();
+                      await triggerAdminNotificationSync();
                       await loadAdminAll();
                       setFeedback({
                         type: 'ok',
@@ -1744,7 +1750,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     type="button"
                     onClick={async () => {
                       const next = !operationalStatus.isSimulationOpen;
-                      setSimulationOpenMode(next);
+                      await setSimulationOpenMode(next);
                       await onRefreshGlobal();
                       setFeedback({
                         type: 'ok',
@@ -1979,28 +1985,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onChange={(e) =>
                         setNewAdminForm({ ...newAdminForm, identifier: e.target.value })
                       }
-                      placeholder="NIP / ID Pegawai"
+                      placeholder="NIP / NIM"
                       className="rounded-lg border border-[#D8D0C0] px-3 py-2 text-xs font-mono"
                     />
                     <input
-                      type="email"
+                      type="password"
                       required
-                      value={newAdminForm.email}
+                      inputMode="numeric"
+                      pattern="\d{6}"
+                      maxLength={6}
+                      value={newAdminForm.recovery_pin}
                       onChange={(e) =>
-                        setNewAdminForm({ ...newAdminForm, email: e.target.value })
+                        setNewAdminForm({
+                          ...newAdminForm,
+                          recovery_pin: e.target.value.replace(/\D/g, '').slice(0, 6),
+                        })
                       }
-                      placeholder="Email resmi"
-                      className="rounded-lg border border-[#D8D0C0] px-3 py-2 text-xs"
-                    />
-                    <input
-                      type="tel"
-                      required
-                      value={newAdminForm.phone}
-                      onChange={(e) =>
-                        setNewAdminForm({ ...newAdminForm, phone: e.target.value })
-                      }
-                      placeholder="Nomor HP"
-                      className="rounded-lg border border-[#D8D0C0] px-3 py-2 text-xs"
+                      placeholder="Kode PIN Pemulihan (6 digit)"
+                      className="rounded-lg border border-[#D8D0C0] px-3 py-2 text-xs font-mono"
                     />
                     <input
                       type="password"
@@ -2011,7 +2013,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setNewAdminForm({ ...newAdminForm, password: e.target.value })
                       }
                       placeholder="Password awal (min. 8 karakter)"
-                      className="sm:col-span-2 rounded-lg border border-[#D8D0C0] px-3 py-2 text-xs"
+                      className="rounded-lg border border-[#D8D0C0] px-3 py-2 text-xs"
                     />
                   </div>
                   <button

@@ -171,6 +171,7 @@ export interface LibrarySettings {
   fine_per_book_per_day: number;
   return_cutoff_time: string;
   official_logo_data_url: string | null;
+  simulation_open_mode?: boolean;
   updated_at: string;
 }
 
